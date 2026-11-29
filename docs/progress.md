@@ -4,10 +4,10 @@
 整體架構與後續規劃以「YouBike 2.0 專案設計定版 v1.3」為準，本文件只記錄已實作的部分。
 
 - 最後更新：2026-11-29
-- 測試數量：728 項（transform 28、collect 39、schema 61、check_health 13、snapshot 100、
-  snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 60、line_commands 48、deploy_api 44）。
-  未設定測試資料庫時 Linux 為 597 passed、131 skipped（schema、snapshot_job_db、repository_db、api_db 共 131 項需要資料庫）；
-  Windows 本機另有 3 項 skip，為 594 passed、134 skipped。
+- 測試數量：788 項（transform 28、collect 39、schema 61、schema_002 49、migration_files 8、check_health 13、snapshot 100、
+  snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 60、line_commands 48、deploy_api 47）。
+  未設定測試資料庫時 Linux 為 608 passed、180 skipped（schema、schema_002、snapshot_job_db、repository_db、api_db 共 180 項需要資料庫）；
+  Windows 本機另有 3 項 skip，預期為 605 passed、183 skipped。
 
 ---
 
@@ -610,6 +610,35 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 - **VM 部署與手機實測**：等 API-3 收尾 D-4 閒置測試完成後再做。LINE 金鑰放 `/etc/youbike/api.env`（root:root、600），
   不進 Git、日誌、shell history 或診斷輸出；Webhook 改為 `https://youbike-data-mvp.duckdns.org/line/webhook`。
 
+### LINE-2a：migration `002`（Webhook 事件與每日額度）與 API 角色權限（2026-11-29，只改 repo，VM 未變更）
+
+- **範圍**：Redis 方案與 PostgreSQL-only 方案共用的資料層（設計文件 `claude/youbike-notes-2026-11-29-line2-design.md` 第二節）。
+  不含 webhook 整合、限流、清理排程與 VM 部署（12/1）。規格見 `docs/schema.md` 第八節。
+- **`migrations/002_line_events_quota.sql`**：`line_webhook_events`（主鍵 `webhook_event_id`、四種狀態、兩個索引）、
+  `line_user_daily_usage`、`line_global_daily_usage`（`llm_calls`、`tokens_used bigint`，皆 NOT NULL、預設 0、`>= 0`）。
+  不存原始 userId，`user_hash` 限 64 碼小寫十六進位。整個檔案包在單一 transaction，中途失敗全部回滾；不用 `IF NOT EXISTS`。
+- **權限**（`deploy/api-db-role.sql`）：`youbike_api` 對三張新表只有 SELECT、INSERT、UPDATE；沒有 DELETE、TRUNCATE
+  （清理由擁有者 `youbike` 執行）。`default_transaction_read_only = on` 保留，寫入時以 `BEGIN READ WRITE` 開啟。
+  必須在 `002` 之後執行。`api-db-role-check.sql` 的第 3 項改為含 LINE 三張表的完整清單，另加第 8 項 `no_delete_truncate`，共 8 項。
+- **契約 SQL**（目前寫在 `tests/test_schema_002.py`，12/1 移到 `src/` 後改為匯入）：冪等插入、三種條件式狀態轉移
+  （終止狀態不會被覆蓋；`received`／`processing` 超過 5 分鐘改 `failed`）、額度原子扣除（固定先全站、再個人，任一邊已滿整筆回滾）。
+- **測試**：`tests/test_schema_002.py` 49 項（需要資料庫）：約束與預設值、`tokens_used` 預設 0／非負／超過 integer 範圍、
+  migration 中途失敗不留下部分變更（psycopg 與 `psql -v ON_ERROR_STOP=1 -f` 兩種方式）、重複執行失敗、事件 ID 唯一與 `ON CONFLICT`、
+  狀態轉移與 5 分鐘邊界、額度上限與回滾、**併發**。`tests/test_migration_files.py` 8 項（不需要資料庫）：單一 transaction、
+  沒有 `IF NOT EXISTS`、002 不含 GRANT／DROP 等、`tokens_used` 欄位與約束。`tests/test_deploy_api.py` 改為 47 項（GRANT 完整清單、
+  寫入權限只在 LINE 三張表、檢查 SQL 的完整清單與第 8 項）。
+- **併發測試方式**：每個測試用兩條獨立連線（另一條觀察用），設定 `lock_timeout = 10s`、`statement_timeout = 15s`、執行緒最多等 20 秒。
+  holder 在交易中扣額度後**不提交**；waiter 在另一個執行緒開始，以 `pg_blocking_pids()` 確認 waiter 正在等 holder 的鎖（證明交易確實重疊），
+  holder 才提交。案例：個人額度剩 1、全站額度剩 1（不同使用者，輸的一方不留下個人列）、當天第一次使用（兩邊同時建立全站列）、
+  同一個 `webhookEventId` 同時插入（只有一方成功）；另有 6 條連線以 Barrier 同時扣同一位使用者（上限 3，恰好 3 次成功）。
+- **實際權限驗證**（本機 PostgreSQL 16.15，暫用資料庫 `youbike`）：套用 001、002、`api-db-role.sql` 後檢查腳本 8 項 `t`、結束代碼 0；
+  分別多給 DELETE、TRUNCATE、既有表 INSERT 或收回 UPDATE，結束代碼皆為 3。以 `youbike_api` 登入（peer）：預設交易寫入被拒
+  （read-only transaction）；`BEGIN READ WRITE` 可寫 LINE 表；DELETE、TRUNCATE 與既有表 INSERT 皆 `permission denied`。
+- **突變測試**：002 拿掉 BEGIN、拿掉 `tokens_used` CHECK、拿掉預設值、改 integer、拿掉 status CHECK、user_hash 允許大寫、改用 IF NOT EXISTS、
+  拿掉部分索引；角色多給 DELETE／TRUNCATE、拿掉 LINE GRANT、既有表多給 INSERT；檢查 SQL 少 UPDATE、多 DELETE、第 8 項不查 TRUNCATE、
+  總結漏第 8 項；契約 SQL 額度差一、全站不檢查上限、先個人後全站、FINISH 不檢查 processing、逾時也改 done、逾時邊界改 `<=`、
+  拿掉 ON CONFLICT；併發測試的 holder 先提交（交易不重疊）。共 24 項，各至少 1 項測試失敗。
+
 ---
 
 ## 下一步
@@ -618,11 +647,11 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 
 1. **API-3 收尾（VM）**：部署 `MemorySwapMax=0`、15 分鐘診斷＋與 4C 重疊的壓測、閒置測試，依結案門檻結案
    （API-3b 已於 2026-11-28 上線；驗收第 7 項與 `EXPLAIN ANALYZE` 已完成）。
-2. **LINE Bot**：`webhookEventId` 冪等；限流與額度（簽章驗證在 LINE-0、固定指令與定位查詢在 LINE-1 完成）。
+2. **LINE Bot**：`webhookEventId` 冪等與額度的程式整合、限流（Redis 優先、PostgreSQL-only 備援，部署前依設計文件第九節決定）、
+   清理排程、`/ready/line`；資料表與權限已在 LINE-2a 完成（簽章驗證在 LINE-0、固定指令與定位查詢在 LINE-1 完成）。
    個資處理（2026-11-23 決定）：
-   - **migration `002` 建表時，LINE userId 一律存 HMAC 值、不存原始值**，並設定保存期限（期限與清理方式建表時決定）。
-     建議（建表時確認）：資料表用的 HMAC 金鑰與日誌用的衍生金鑰分開管理（例如獨立環境變數），
-     避免 channel secret 重新發行後所有已存的雜湊值失效。日誌代碼隨 channel secret 改變可以接受。
+   - LINE userId 只存 HMAC 64 碼（LINE-2a 已以 CHECK 限制）；保存期限事件 7 天、每日用量 30 天（2026-11-29 決定，清理排程待做）。
+     資料表用的 HMAC 金鑰為獨立的 `YOUBIKE_USER_HMAC_KEY`，與日誌用的衍生金鑰分開（2026-11-29 決定）。
    - follow（加好友）事件回覆歡迎訊息時**附隱私說明**：記錄哪些資料、用途、保存多久。
 3. **LLM Function Calling**：最小範圍 1～2 個工具。送給 OpenAI 之前先做 **PII 遮罩**（例如電話、email、身分證字號等），
    且不送出 LINE userId。

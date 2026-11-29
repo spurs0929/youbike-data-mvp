@@ -194,24 +194,40 @@ def test_role_name_matches_unit_user(role_sql):
     assert "CREATE ROLE youbike_api LOGIN" in role_sql
 
 
-def test_role_is_select_only_on_three_tables(role_sql):
+LINE_TABLES = "line_webhook_events, line_user_daily_usage, line_global_daily_usage"
+
+
+def test_role_grants_are_exact(role_sql):
+    # 查詢用三張表只有 SELECT；LINE-2a 的三張表只有 SELECT、INSERT、UPDATE
     grants = re.findall(r"GRANT\s+(.+?)\s+TO\s+youbike_api", role_sql, flags=re.DOTALL)
     assert [" ".join(g.split()) for g in grants] == [
         "CONNECT ON DATABASE youbike",
         "USAGE ON SCHEMA public",
         "SELECT ON TABLE stations, station_snapshots, fetch_batches",
+        f"SELECT, INSERT, UPDATE ON TABLE {LINE_TABLES}",
     ]
     upper = role_sql.upper()
     for forbidden in (
-        "INSERT",
-        "UPDATE",
         "DELETE",
         "TRUNCATE",
+        "REFERENCES",
+        "TRIGGER",
         "ALL PRIVILEGES",
+        "ALL TABLES",
         "PASSWORD",
     ):
         assert forbidden not in upper
     assert "NOSUPERUSER" in upper and "NOCREATEROLE" in upper
+
+
+def test_role_write_privileges_only_on_line_tables(role_sql):
+    # INSERT、UPDATE 只能出現在 LINE 三張表的那一行 GRANT
+    for line in role_sql.splitlines():
+        upper = line.upper()
+        if "INSERT" in upper or "UPDATE" in upper:
+            assert line.strip() == (
+                f"GRANT SELECT, INSERT, UPDATE ON TABLE {LINE_TABLES} TO youbike_api;"
+            )
 
 
 def test_role_defense_in_depth_settings(role_sql):
@@ -243,7 +259,7 @@ def test_role_check_sql_is_read_only():
     # 檢查腳本只能查詢：每個敘述都以 SELECT 或 WITH 開頭；
     # 唯一的例外是不通過時讓 psql 非零結束的 DO 區塊，裡面只有 RAISE EXCEPTION
     queries, blocks = _role_check_statements()
-    assert len(queries) == 9  # 7 項檢查＋info＋總結
+    assert len(queries) == 10  # 8 項檢查＋info＋總結
     for statement in queries:
         assert statement.split()[0].upper() in {"SELECT", "WITH"}, statement
     assert len(blocks) == 1
@@ -259,8 +275,8 @@ def test_role_check_sql_exits_non_zero_when_any_check_fails():
     assert lines.index("\\set ON_ERROR_STOP on") < next(
         i for i, line in enumerate(lines) if line.startswith("SELECT")
     )
-    # 7 項檢查各自存進 c1_～c7_，總結要把 7 項全部 AND 起來
-    for n in range(1, 8):
+    # 8 項檢查各自存進 c1_～c8_，總結要把 8 項全部 AND 起來
+    for n in range(1, 9):
         assert f"\\gset c{n}_" in lines
         assert f":'c{n}_ok'::boolean" in text
     assert "\\if :all_ok" in lines
@@ -277,9 +293,33 @@ def test_role_check_sql_covers_effective_privileges():
         "aclexplode",  # PUBLIC 授權
         "has_schema_privilege",
         "has_database_privilege",
-        "ARRAY['fetch_batches:SELECT', 'station_snapshots:SELECT', 'stations:SELECT']",
     ):
         assert needle in text
+
+
+def test_role_check_sql_expects_exact_table_privileges():
+    # 第 3 項必須是完整清單的等值比較：多一項（例如 DELETE）或少一項（例如 UPDATE）都算 f
+    text = _read("api-db-role-check.sql")
+    match = re.search(r"= ARRAY\[(.*?)\] AS ok", text, flags=re.DOTALL)
+    assert match, "第 3 項沒有用完整清單比較"
+    expected = re.findall(r"'([^']+)'", match.group(1))
+    line = [
+        f"{table}:{priv}"
+        for table in sorted(LINE_TABLES.split(", "))
+        for priv in ("INSERT", "SELECT", "UPDATE")
+    ]
+    assert expected == sorted(
+        ["fetch_batches:SELECT", "station_snapshots:SELECT", "stations:SELECT", *line]
+    )
+    assert not any(p.endswith((":DELETE", ":TRUNCATE")) for p in expected)
+
+
+def test_role_check_sql_reports_delete_and_truncate_separately():
+    text = _read("api-db-role-check.sql")
+    block = text[text.index("SELECT 'no_delete_truncate'") : text.index("\\gset c8_")]
+    assert "ARRAY['DELETE', 'TRUNCATE']" in block
+    assert "count(*) = 0 AS ok" in block
+    assert "has_table_privilege('youbike_api'" in block
 
 
 # ================================================================ 延遲診斷腳本（API-3 收尾）

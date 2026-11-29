@@ -743,6 +743,10 @@ info:database_temp | | true
 result | t | 7 項全部通過
 ```
 
+> **LINE-2a 之後**（migration `002` 套用、`api-db-role.sql` 重新執行之後），檢查變為 8 項：
+> `table_privileges` 另含 LINE 三張表的 `INSERT`、`SELECT`、`UPDATE`，並多一行 `no_delete_truncate | t | (none)`，
+> 最後一行為 `result | t | 8 項全部通過`。部署步驟於 LINE-2 部署時補在本文件。
+
 任何一項為 `f` 時，最後一行是 `result | f | ...`，接著出現 `ERROR:  api-db-role-check: 有檢查項目未通過`，
 `echo $?` 為 `3`（角色不存在等查詢錯誤也是 `3`）。腳本內已設定 `ON_ERROR_STOP`，命令列少了 `-v ON_ERROR_STOP=1` 也一樣。
 

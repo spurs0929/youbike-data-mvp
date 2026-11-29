@@ -478,7 +478,61 @@ CREATE TABLE station_hourly_stats (
 
 ---
 
-## 八、交給 4A-2 的事項
+## 八、LINE-2a：Webhook 事件與每日額度（`migrations/002_line_events_quota.sql`）
+
+依據：設計文件 `claude/youbike-notes-2026-11-29-line2-design.md` 第二節（2026-11-29 定稿）。
+Redis 方案與 PostgreSQL-only 方案共用；PostgreSQL 版限流表只在選備援方案時另建 `003`。
+
+### 共通
+
+- 不存原始 LINE userId：`user_hash` 為 HMAC-SHA256 的 64 碼小寫十六進位（`^[0-9a-f]{64}$`），
+  金鑰為獨立的 `YOUBIKE_USER_HMAC_KEY`（與日誌用的 16 碼代碼不同金鑰）。
+- 權限：`youbike_api` 對三張表只有 SELECT、INSERT、UPDATE，沒有 DELETE、TRUNCATE（`deploy/api-db-role.sql`）。
+  角色預設唯讀交易，寫入時以 `BEGIN READ WRITE` 開啟讀寫交易。
+- 保存期限：事件 7 天、每日用量 30 天；清理由資料表擁有者 `youbike` 執行（清理工作在 LINE-2 部署時加入）。
+
+### `line_webhook_events`
+
+| 欄位 | 型別 | 約束 |
+|---|---|---|
+| `webhook_event_id` | text | 主鍵；非空白、最多 64 字（LINE 為 26 字元 ULID） |
+| `user_hash` | text | NULL 或 64 碼小寫十六進位 |
+| `event_type` | text | NOT NULL；非空白、最多 32 字 |
+| `is_redelivery` | boolean | NOT NULL，預設 false（`deliveryContext.isRedelivery`，只用來觀察） |
+| `status` | text | NOT NULL，預設 `received`；`received`／`processing`／`done`／`failed` |
+| `received_at`、`updated_at` | timestamptz | NOT NULL，預設 `now()`；`updated_at >= received_at` |
+
+索引：`received_at`（清理）、`updated_at WHERE status IN ('received','processing')`（逾時處理）。
+
+**冪等**：`INSERT … ON CONFLICT (webhook_event_id) DO NOTHING RETURNING …`，沒有回傳列就是重送，直接略過。
+重送一律由主鍵擋下，不會因為狀態是 `failed` 而重新處理。
+
+**狀態轉移**（只用條件式 UPDATE；`done`、`failed` 為終止狀態，任何 UPDATE 都不會比對到）：
+
+| 轉移 | 條件 |
+|---|---|
+| received → processing | `WHERE webhook_event_id = … AND status = 'received'` |
+| processing → done／failed | `WHERE webhook_event_id = … AND status = 'processing'` |
+| 逾時 → failed（不重試） | `WHERE status IN ('received','processing') AND updated_at < now() - interval '5 minutes'` |
+
+### `line_user_daily_usage`、`line_global_daily_usage`
+
+| 表 | 主鍵 | 欄位 |
+|---|---|---|
+| `line_user_daily_usage` | `(usage_date, user_hash)` | `llm_calls integer`、`tokens_used bigint`：皆 NOT NULL、預設 0、`>= 0` |
+| `line_global_daily_usage` | `usage_date` | 同上 |
+
+- `usage_date` 由程式以 Asia/Taipei 日期計算後傳入。
+- `tokens_used` 供 LLM 階段的 token 結算（v1.4 8.6.4），LINE-2a 只建立欄位。
+- **原子扣除**（一個交易，固定先全站、再個人）：
+  1. `INSERT` 全站列 `ON CONFLICT DO NOTHING` → `UPDATE … SET llm_calls = llm_calls + 1 WHERE … AND llm_calls < 全站上限 RETURNING`，0 列 → 回滾。
+  2. `INSERT` 個人列 `ON CONFLICT DO NOTHING` → 同樣的條件式 `UPDATE`，0 列 → 回滾（全站那一筆一起回滾）。
+  - 所有交易都先鎖全站列，因此不會互相等待形成死結；同一天的扣除在全站列上排隊。
+  - 額度已滿時兩邊都不扣；全站已滿時不會建立個人列。
+
+---
+
+## 九、交給 4A-2 的事項
 
 已於 4A-2 完成（`migrations/001_init.sql`、`tests/test_schema.py`）。保留本節作為測試範圍的紀錄。
 

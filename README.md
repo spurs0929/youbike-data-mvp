@@ -40,11 +40,14 @@ src/
   explore.py    Batch 2：資料探索報告
   collect.py    Batch 3：定時擷取、保存原始檔與批次紀錄
 migrations/
-  001_init.sql  Batch 4A：建立四張資料表與索引
+  001_init.sql              Batch 4A：建立四張資料表與索引
+  002_line_events_quota.sql LINE-2a：LINE Webhook 事件（冪等）與每日 LLM 額度三張表
 tests/
   test_transform.py
   test_collect.py
   test_schema.py  Batch 4A：資料表約束測試（需要測試資料庫）
+  test_schema_002.py  LINE-2a：002 的約束、狀態轉移、額度扣除與併發測試（需要測試資料庫）
+  test_migration_files.py  migration 檔的靜態檢查（不需要資料庫）
 docs/
   progress.md   開發紀錄與設計決策
   schema.md     資料表規格與約束
@@ -120,8 +123,10 @@ createdb -U postgres -O youbike_test -E UTF8 -T template0 youbike_test_db
 
 ```bash
 psql -v ON_ERROR_STOP=1 -h <host> -U <user> -d <database> -f migrations/001_init.sql
+psql -v ON_ERROR_STOP=1 -h <host> -U <user> -d <database> -f migrations/002_line_events_quota.sql
 ```
 
+- 依編號順序執行；每個檔案都包在單一 transaction 中，中途失敗會整個回滾。
 - 同一個 schema 只能執行一次，重複執行會失敗（`relation already exists`），且不留下部分變更。
 - 之後的變更以 `002_*.sql` 等新檔案進行，不修改已套用的檔案。
 - **跑測試不需要手動套用**：測試會自行在隨機 schema 中套用。
