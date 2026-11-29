@@ -1,10 +1,18 @@
-"""LINE Messaging API webhook（LINE-0）：簽章驗證、事件解析、回覆文字訊息。
+"""LINE Messaging API webhook：簽章驗證、事件解析（LINE-0）與固定指令、定位查詢（LINE-1）。
 
 分工：
 - LINE 協定交給官方 SDK（line-bot-sdk v3）：X-Line-Signature 驗證與事件解析用
   linebot.v3.webhook.WebhookParser，回覆用 linebot.v3.messaging.MessagingApi。
-- 本模組負責路由、安全邊界與錯誤處理；冪等（webhookEventId）、限流、額度、
-  站點查詢與 LLM 在後續階段加入。
+- 本模組負責路由、安全邊界與錯誤處理；訊息內容轉成查詢與回覆文字在 line_commands.py。
+- 冪等（webhookEventId）、限流、額度、follow 歡迎訊息與 LLM 在後續階段加入。
+
+事件處理（LINE-1）：
+- 文字訊息 → LineCommandHandler.reply_for_text（說明、站號、站名搜尋）
+- 位置訊息 → LineCommandHandler.reply_for_location（附近站點）
+- 其他訊息（貼圖、圖片、語音、檔案等）→ 固定提示，不查詢
+- 其他事件（加好友、封鎖等）→ 略過
+- 資料庫無法使用 → 回覆「查詢服務暫時無法使用」；其他非預期錯誤 → 回覆「查詢時發生錯誤」，
+  兩者都只記例外類型，HTTP 仍回 200。查詢與回覆在同一個執行緒池工作中完成，不卡住事件迴圈。
 
 端點：POST /line/webhook
 
@@ -23,7 +31,7 @@
 - LINE_CHANNEL_ACCESS_TOKEN：呼叫 Reply API 用。
 未設定或空白時 read_line_config() 回傳 None，webhook 一律 503；其餘 API 照常運作。
 
-日誌：不記錄 secret、access token、reply token、簽章值、訊息內容與 LINE userId。
+日誌：不記錄 secret、access token、reply token、簽章值、訊息內容、位置座標與 LINE userId。
 除錯需要辨識使用者時，只記 user_log_id()：以 channel secret 衍生的金鑰對 userId 做 HMAC-SHA256，
 取十六進位前 16 碼（64 bit）。同一個 userId 每次得到相同代碼，但無法由代碼反推 userId。
 
@@ -58,8 +66,21 @@ from linebot.v3.messaging import (
     TextMessage,
 )
 from linebot.v3.webhook import WebhookParser
-from linebot.v3.webhooks import MessageEvent, TextMessageContent
+from linebot.v3.webhooks import (
+    LocationMessageContent,
+    MessageEvent,
+    TextMessageContent,
+)
 from starlette.concurrency import run_in_threadpool
+
+from line_commands import (
+    ERROR_TEXT,
+    UNAVAILABLE_TEXT,
+    UNSUPPORTED_TEXT,
+    Clock,
+    LineCommandHandler,
+)
+from repository import RepositoryUnavailableError, StationRepository
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +95,6 @@ MAX_BODY_BYTES = 1024 * 1024
 MAX_TEXT_LENGTH = 5000
 # Reply API 的 (連線, 讀取) timeout 秒數；SDK 轉成 urllib3.Timeout(connect=…, read=…)。
 REPLY_TIMEOUT_S = (3.0, 5.0)
-ECHO_PREFIX = "收到："
 # 日誌用的使用者代碼：HMAC 金鑰由 channel secret 衍生（加上用途標籤，與簽章驗證用途分開）
 USER_LOG_KEY_LABEL = b"youbike-line-user-log-v1"
 USER_LOG_ID_LENGTH = 16
@@ -154,11 +174,6 @@ def truncate_utf16(text: str, limit: int = MAX_TEXT_LENGTH) -> str:
     return text
 
 
-def build_echo_text(user_text: str) -> str:
-    """LINE-0 的固定回覆：「收到：<使用者訊息>」，超過 LINE 上限時截斷。"""
-    return truncate_utf16(ECHO_PREFIX + user_text)
-
-
 async def read_body_limited(request: Request, limit: int) -> bytes | None:
     """邊讀邊累計 body 大小；超過 limit 時立刻停止讀取並回傳 None。
 
@@ -173,6 +188,30 @@ async def read_body_limited(request: Request, limit: int) -> bytes | None:
     return bytes(body)
 
 
+def truncate_reply(text: str) -> str:
+    """回覆文字超過 LINE 上限（UTF-16 code unit）時截斷。"""
+    return truncate_utf16(text, MAX_TEXT_LENGTH)
+
+
+def compose_reply(event, handler: LineCommandHandler) -> str | None:
+    """依事件類型產生回覆文字；不需要回覆時回傳 None。會查詢資料庫（同步）。"""
+    if not isinstance(event, MessageEvent) or not event.reply_token:
+        return None
+    message = event.message
+    try:
+        if isinstance(message, TextMessageContent):
+            return handler.reply_for_text(message.text)
+        if isinstance(message, LocationMessageContent):
+            return handler.reply_for_location(message.latitude, message.longitude)
+    except RepositoryUnavailableError:
+        logger.warning("LINE webhook：資料庫暫時無法使用")
+        return UNAVAILABLE_TEXT
+    except Exception as exc:  # noqa: BLE001 — 查詢錯誤只回固定訊息，細節不給使用者
+        logger.error("LINE webhook：查詢失敗（%s）", type(exc).__name__)
+        return ERROR_TEXT
+    return UNSUPPORTED_TEXT
+
+
 def _error(status_code: int, detail: str) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"detail": detail})
 
@@ -180,20 +219,32 @@ def _error(status_code: int, detail: str) -> JSONResponse:
 def create_line_router(
     config: LineConfig | None,
     *,
+    repository: StationRepository,
     reply_func: ReplyFunc | None = None,
+    clock: Clock | None = None,
 ) -> APIRouter:
     """建立 webhook 路由。
 
     - config 為 None：路由仍存在，但一律回 503，不做任何處理（fail closed）。
-    - reply_func：只供測試注入；正式環境用 make_sdk_reply()。
+    - repository：站點查詢（與查詢 API 共用同一個實作）。
+    - reply_func、clock：只供測試注入；正式環境用 make_sdk_reply() 與目前時間。
     """
     router = APIRouter()
+    handler = LineCommandHandler(repository, clock=clock)
     parser = WebhookParser(config.channel_secret) if config is not None else None
     user_log_key = (
         derive_user_log_key(config.channel_secret) if config is not None else b""
     )
     if config is not None and reply_func is None:
         reply_func = make_sdk_reply(config.channel_access_token)
+
+    def _process_event(event) -> bool:
+        """查詢並回覆一個事件（在執行緒池執行）；有回覆時回傳 True。"""
+        text = compose_reply(event, handler)
+        if text is None:
+            return False
+        reply_func(event.reply_token, truncate_reply(text))
+        return True
 
     @router.post(WEBHOOK_PATH, include_in_schema=False)
     async def line_webhook(request: Request):
@@ -233,16 +284,9 @@ def create_line_router(
                 getattr(event, "type", "-"),
                 user_log_id(getattr(source, "user_id", None), user_log_key),
             )
-            if not (
-                isinstance(event, MessageEvent)
-                and isinstance(event.message, TextMessageContent)
-                and event.reply_token
-            ):
-                continue
-            text = build_echo_text(event.message.text)
             try:
-                await run_in_threadpool(reply_func, event.reply_token, text)
-                replied += 1
+                if await run_in_threadpool(_process_event, event):
+                    replied += 1
             except Exception as exc:  # noqa: BLE001 — 刻意接住所有回覆錯誤，只寫日誌
                 # 回覆失敗（LINE 回 4xx/5xx、網路錯誤）不影響其他事件，也不回 500：
                 # 回 500 會讓 LINE 重送，而 reply token 已用過或過期，重送只會再失敗。

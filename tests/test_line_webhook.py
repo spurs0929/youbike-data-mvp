@@ -1,6 +1,6 @@
 """Tests for src/line_webhook.py（LINE-0）與 app_main 的 webhook 掛載。
 
-不連網、不需要資料庫：
+不連網、不需要資料庫（站點查詢用 InMemoryStationRepository）：
 - 簽章由測試自己用 HMAC-SHA256＋base64 計算（與 LINE 平台相同的算法），
   再交給 SDK 的 WebhookParser 驗證。
 - 回覆以 reply_func 注入假函式；SDK 回覆路徑另以替換 RESTClientObject.request 檢查送出的 HTTP 請求。
@@ -14,6 +14,8 @@ import json
 import logging
 import threading
 import time
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import urllib3
@@ -24,6 +26,12 @@ from linebot.v3.messaging.rest import RESTClientObject
 
 import app_main
 import line_webhook
+from line_commands import (
+    ERROR_TEXT,
+    HELP_TEXT,
+    UNAVAILABLE_TEXT,
+    UNSUPPORTED_TEXT,
+)
 from line_webhook import (
     MAX_BODY_BYTES,
     MAX_TEXT_LENGTH,
@@ -31,21 +39,54 @@ from line_webhook import (
     USER_LOG_ID_LENGTH,
     WEBHOOK_PATH,
     LineConfig,
-    build_echo_text,
     create_line_router,
     derive_user_log_key,
     make_sdk_reply,
     read_body_limited,
     read_line_config,
+    truncate_reply,
     truncate_utf16,
     user_log_id,
     utf16_length,
+)
+from repository import (
+    InMemoryStationRepository,
+    RepositoryUnavailableError,
+    StationStatus,
 )
 
 SECRET = "test-channel-secret-0123456789"
 TOKEN = "test-access-token-abcdefghij"
 CONFIG = LineConfig(channel_secret=SECRET, channel_access_token=TOKEN)
 USER_ID = "U0123456789abcdef0123456789abcdef"
+NOW = datetime(2026, 11, 23, 7, 0, tzinfo=timezone.utc)  # 臺灣時間 15:00
+SLOT = NOW - timedelta(minutes=5)
+
+
+def station(station_id, name, lat=25.0330, lng=121.5654, **overrides):
+    status = StationStatus(
+        station_id=station_id,
+        station_name=name,
+        district="信義區",
+        address="某路",
+        latitude=lat,
+        longitude=lng,
+        total_spaces=20,
+        available_bikes=5,
+        available_spaces=15,
+        is_active=True,
+        is_valid=True,
+        invalid_reason=None,
+        info_time=SLOT - timedelta(minutes=1),
+        slot_time=SLOT,
+    )
+    return replace(status, **overrides)
+
+
+STATIONS = [
+    station("500101001", "YouBike2.0_捷運市政府站(3號出口)"),
+    station("500101002", "YouBike2.0_市府轉運站", lat=25.0412, lng=121.5654),
+]
 
 
 def sign(body: bytes, secret: str = SECRET) -> str:
@@ -111,9 +152,15 @@ class SpyReply:
             raise self.fail_on[reply_token]
 
 
-def make_client(config=CONFIG, reply=None):
+def make_client(config=CONFIG, reply=None, repository=None):
+    if repository is None:
+        repository = InMemoryStationRepository(STATIONS)
     app = FastAPI()
-    app.include_router(create_line_router(config, reply_func=reply))
+    app.include_router(
+        create_line_router(
+            config, repository=repository, reply_func=reply, clock=lambda: NOW
+        )
+    )
 
     @app.get("/health")
     def health():
@@ -136,10 +183,10 @@ def post(client, body: bytes, signature: str | None = "auto", **headers):
 
 def test_valid_signature_text_message_replies_once():
     spy = SpyReply()
-    response = post(make_client(reply=spy), payload(text_event("你好")))
+    response = post(make_client(reply=spy), payload(text_event("說明")))
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
-    assert spy.calls == [("reply-token-1", "收到：你好")]
+    assert spy.calls == [("reply-token-1", HELP_TEXT)]
 
 
 @pytest.mark.parametrize(
@@ -223,25 +270,111 @@ def test_unconfigured_webhook_fails_closed(secret_used_by_attacker):
 # ================================================================ 事件處理
 
 
-def test_non_text_and_unknown_events_are_skipped():
+def location_event(lat=25.0331, lng=121.5655, reply_token="rt-loc"):
+    event = base_event(reply_token=reply_token, event_id="01EVTL")
+    event["message"] = {
+        "type": "location",
+        "id": "325708",
+        "title": "我的位置",
+        "address": "臺北市信義區市府路",
+        "latitude": lat,
+        "longitude": lng,
+    }
+    return event
+
+
+def image_event():
+    event = base_event(reply_token="rt-image", event_id="01EVTI")
+    event["message"] = {
+        "type": "image",
+        "id": "354718705033693859",
+        "quoteToken": "quote-token-3",
+        "contentProvider": {"type": "line"},
+    }
+    return event
+
+
+def test_follow_and_unknown_events_are_skipped():
     unknown = base_event("brand_new_event_type", reply_token="reply-token-x")
     spy = SpyReply()
-    body = payload(sticker_event(), follow_event(), unknown)
+    body = payload(follow_event(), unknown)
     response = post(make_client(reply=spy), body)
     assert response.status_code == 200
     assert spy.calls == []
 
 
-def test_multiple_events_reply_to_each_text_in_order():
+def test_sticker_and_image_get_unsupported_notice():
+    spy = SpyReply()
+    response = post(make_client(reply=spy), payload(sticker_event(), image_event()))
+    assert response.status_code == 200
+    assert spy.calls == [
+        ("reply-token-sticker", UNSUPPORTED_TEXT),
+        ("rt-image", UNSUPPORTED_TEXT),
+    ]
+
+
+def test_station_name_search_replies_with_status():
+    spy = SpyReply()
+    post(make_client(reply=spy), payload(text_event("市政府")))
+    ((token, text),) = spy.calls
+    assert token == "reply-token-1"
+    assert "捷運市政府站(3號出口)（信義區）" in text
+    assert "可借 5 台｜可還 15 位" in text
+    assert "資料時間 14:54" in text
+
+
+def test_location_message_replies_with_nearby_stations():
+    spy = SpyReply()
+    post(make_client(reply=spy), payload(location_event()))
+    ((token, text),) = spy.calls
+    assert token == "rt-loc"
+    assert text.startswith("附近 500 公尺內的站點")
+    assert "捷運市政府站(3號出口)" in text
+    assert "市府轉運站" not in text  # 約 900 公尺，超出半徑
+
+
+def test_multiple_events_reply_to_each_in_order():
     spy = SpyReply()
     body = payload(
-        text_event("第一則", reply_token="rt-a", event_id="E1"),
+        text_event("說明", reply_token="rt-a", event_id="E1"),
         sticker_event(),
-        text_event("第二則", reply_token="rt-b", event_id="E2"),
+        location_event(reply_token="rt-b"),
     )
     response = post(make_client(reply=spy), body)
     assert response.status_code == 200
-    assert spy.calls == [("rt-a", "收到：第一則"), ("rt-b", "收到：第二則")]
+    assert [token for token, _ in spy.calls] == ["rt-a", "reply-token-sticker", "rt-b"]
+    assert spy.calls[0][1] == HELP_TEXT
+
+
+class BrokenRepository:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def get_station(self, station_id):
+        raise self.exc
+
+    def search_by_name(self, keyword, limit=10):
+        raise self.exc
+
+    def find_nearby(self, latitude, longitude, radius_m=500.0, limit=10):
+        raise self.exc
+
+
+@pytest.mark.parametrize(
+    "exc,expected",
+    [
+        (RepositoryUnavailableError("db down"), UNAVAILABLE_TEXT),
+        (RuntimeError("bug with secret detail"), ERROR_TEXT),
+    ],
+)
+def test_repository_errors_reply_fixed_text_and_return_200(exc, expected, caplog):
+    spy = SpyReply()
+    client = make_client(reply=spy, repository=BrokenRepository(exc))
+    with caplog.at_level(logging.INFO):
+        response = post(client, payload(text_event("市政府"), location_event()))
+    assert response.status_code == 200
+    assert [text for _, text in spy.calls] == [expected, expected]
+    assert "secret detail" not in caplog.text and "db down" not in caplog.text
 
 
 def test_reply_failure_is_logged_and_still_returns_200(caplog):
@@ -265,14 +398,17 @@ def test_reply_failure_is_logged_and_still_returns_200(caplog):
     assert "事件 3 筆，回覆 1 筆" in caplog.text
 
 
-def test_echo_text_is_truncated_to_line_limit():
-    long_text = "長" * MAX_TEXT_LENGTH
+def test_reply_text_is_truncated_to_line_limit():
+    assert truncate_reply("長" * (MAX_TEXT_LENGTH + 10)) == "長" * MAX_TEXT_LENGTH
+    # 站名極長時，整段回覆仍不超過 LINE 上限
+    long_names = [station(f"9{i}", "市" + "長" * 1500) for i in range(5)]
     spy = SpyReply()
-    post(make_client(reply=spy), payload(text_event(long_text)))
+    post(
+        make_client(reply=spy, repository=InMemoryStationRepository(long_names)),
+        payload(text_event("市")),
+    )
     ((_, text),) = spy.calls
     assert len(text) == MAX_TEXT_LENGTH
-    assert text == build_echo_text(long_text)
-    assert text.startswith("收到：長")
 
 
 # ================================================================ 文字長度（UTF-16）
@@ -307,15 +443,24 @@ def test_truncate_utf16_boundaries(text, limit, expected):
     result.encode("utf-16-le")
 
 
-def test_echo_of_emoji_text_stays_within_line_limit():
-    # LINE-0 以字元數截斷時，5,000 個 emoji 會變成 9,997 個 code unit，LINE 回 400
+def test_truncate_reply_counts_utf16_units():
+    # 以字元數截斷時，5,000 個 emoji 會是 10,000 個 code unit，LINE 回 400
+    result = truncate_reply(APPLE * MAX_TEXT_LENGTH)
+    assert result == APPLE * (MAX_TEXT_LENGTH // 2)
+    assert utf16_length(result) == MAX_TEXT_LENGTH
+
+
+def test_reply_with_emoji_station_names_stays_within_line_limit():
+    # 站名來自外部開放資料，可能含 emoji；整段回覆以 UTF-16 計算仍不超過上限，也不切開 emoji
+    names = [station(f"9{i}", "市" + APPLE * 800) for i in range(5)]
     spy = SpyReply()
-    post(make_client(reply=spy), payload(text_event(APPLE * MAX_TEXT_LENGTH)))
+    post(
+        make_client(reply=spy, repository=InMemoryStationRepository(names)),
+        payload(text_event("市")),
+    )
     ((_, text),) = spy.calls
-    assert utf16_length(text) <= MAX_TEXT_LENGTH
-    assert utf16_length(text) >= MAX_TEXT_LENGTH - 1
-    assert text.startswith("收到：" + APPLE)
-    assert text == build_echo_text(APPLE * MAX_TEXT_LENGTH)
+    assert MAX_TEXT_LENGTH - 1 <= utf16_length(text) <= MAX_TEXT_LENGTH
+    text.encode("utf-16-le")  # 沒有落單的 surrogate
 
 
 @pytest.mark.parametrize(
@@ -365,14 +510,14 @@ def test_oversized_chunked_body_without_content_length_is_413():
 
 def test_chunked_body_within_limit_is_processed():
     spy = SpyReply()
-    body = payload(text_event("分段傳送"))
+    body = payload(text_event("說明"))
     response = make_client(reply=spy).post(
         WEBHOOK_PATH,
         content=chunks_of(body, size=7),
         headers={"X-Line-Signature": sign(body), "Content-Type": "application/json"},
     )
     assert response.status_code == 200
-    assert spy.calls == [("reply-token-1", "收到：分段傳送")]
+    assert spy.calls == [("reply-token-1", HELP_TEXT)]
 
 
 def test_webhook_never_reads_whole_body_at_once(monkeypatch):
@@ -384,9 +529,9 @@ def test_webhook_never_reads_whole_body_at_once(monkeypatch):
 
     monkeypatch.setattr(Request, "body", forbidden_body)
     spy = SpyReply()
-    response = post(make_client(reply=spy), payload(text_event("你好")))
+    response = post(make_client(reply=spy), payload(text_event("說明")))
     assert response.status_code == 200
-    assert spy.calls == [("reply-token-1", "收到：你好")]
+    assert spy.calls == [("reply-token-1", HELP_TEXT)]
 
 
 def test_read_body_limited_stops_reading_once_over_limit():
@@ -448,6 +593,7 @@ def test_logs_never_contain_secrets_tokens_or_message_text(caplog):
     body = payload(text_event("私人訊息內容"))
     bad_signature = sign(body, secret="another-secret")
     with caplog.at_level(logging.DEBUG):
+        post(client, payload(location_event(lat=25.0412345, lng=121.5654321)))
         post(client, body)  # 回覆失敗路徑
         post(client, body, bad_signature)  # 簽章錯誤路徑
         post(client, b"not json")  # 格式錯誤路徑
@@ -456,6 +602,7 @@ def test_logs_never_contain_secrets_tokens_or_message_text(caplog):
     for secret in (SECRET, TOKEN, "reply-token-1", bad_signature, "私人訊息內容"):
         assert secret not in caplog.text
     assert USER_ID not in caplog.text
+    assert "25.0412345" not in caplog.text and "121.5654321" not in caplog.text
 
 
 # ================================================================ userId 不進日誌

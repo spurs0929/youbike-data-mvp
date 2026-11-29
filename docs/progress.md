@@ -3,11 +3,11 @@
 記錄每個批次實際完成的內容、做出的設計決策與理由，以及已知限制。
 整體架構與後續規劃以「YouBike 2.0 專案設計定版 v1.3」為準，本文件只記錄已實作的部分。
 
-- 最後更新：2026-11-24
-- 測試數量：665 項（transform 28、collect 39、schema 61、check_health 13、snapshot 100、
-  snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 52、deploy_api 37）。
-  未設定測試資料庫時為 534 passed、131 skipped（schema、snapshot_job_db、repository_db、api_db 共 131 項需要資料庫）。
-  Windows 本機另有 1 項符號連結測試 skip。
+- 最後更新：2026-11-29
+- 測試數量：728 項（transform 28、collect 39、schema 61、check_health 13、snapshot 100、
+  snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 60、line_commands 48、deploy_api 44）。
+  未設定測試資料庫時 Linux 為 597 passed、131 skipped（schema、snapshot_job_db、repository_db、api_db 共 131 項需要資料庫）；
+  Windows 本機另有 3 項 skip，為 594 passed、134 skipped。
 
 ---
 
@@ -37,7 +37,8 @@ repository.py  StationRepository：最新快照查詢（psycopg_pool 連線池�
       │
       ▼
 api.py / app_main.py  FastAPI 三個查詢端點＋/health、/ready      （API-2a、API-2b）
-      └─ line_webhook.py  POST /line/webhook（LINE 簽章驗證、文字回覆）  （LINE-0）
+      └─ line_webhook.py  POST /line/webhook（LINE 簽章驗證、事件分派）    （LINE-0）
+           └─ line_commands.py  說明、站號、站名搜尋、定位查詢（經 StationRepository）（LINE-1）
 ```
 
 `collect.py` 只負責把原始資料保存下來，不碰資料庫。
@@ -507,7 +508,7 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 
 ---
 
-## LINE Bot（`src/line_webhook.py`）
+## LINE Bot（`src/line_webhook.py`、`src/line_commands.py`）
 
 ### LINE-0：Webhook 與文字回覆（2026-11-23）
 
@@ -571,6 +572,44 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
   權限檢查 SQL 只含查詢且涵蓋各項）。突變測試：改回 `request.body()`、讀完才檢查、拿掉 timeout、改回字元數截斷、
   emoji 算 1 個 code unit，各至少 1 項失敗。接測試資料庫時 664 passed、1 skipped（PostgreSQL 16.15）。
 
+### LINE-1：固定指令與定位查詢（2026-11-24 初版，2026-11-29 以 `086cd86` 重新套用並補強）
+
+- **不呼叫 LLM**（定版 v1.4 8.4 第 4 點）；查詢一律經 `StationRepository`，與查詢 API 共用同一個 `PooledStationRepository`。
+  LINE-0 的「收到：<訊息>」回覆由本節取代。
+- **指令**（`src/line_commands.py`）：
+  - 「說明」「使用說明」「幫助」「help」「?」或空白訊息 → 使用說明。
+  - 純數字 1～32 碼 → 站號查詢；查無時再當站名關鍵字搜尋一次（站名可能含數字，例如「101」）。
+  - 其他文字（去除前後空白後 1～50 字）→ 站名搜尋，最多 5 站；剛好 5 站時提示輸入更完整的站名。超過 50 字不查詢。
+  - **台／臺互換**（2026-11-29）：站名搜尋查詢成功但 0 筆、且關鍵字含「台」或「臺」時，兩字雙向互換後再查一次（最多多查一次）；
+    資料庫無法使用、逾時等例外與不合法的查詢都不會再查。站名照資料原樣顯示，標題保留使用者輸入的關鍵字。
+    只在 LINE 這一層處理，查詢 API 與 Repository 不變（`q=台大` 在 API 仍是 0 筆）。
+  - 位置訊息 → 附近 500 公尺、最多 5 站，依距離排序並顯示公尺數。
+  - 貼圖、圖片、語音、檔案等 → 固定提示「目前只支援文字與位置訊息」，不查詢（v1.4 8.6.1）。
+  - 加好友、封鎖等非訊息事件 → 略過（follow 歡迎訊息與隱私說明待 `002` 決定後再做，v1.4 8.5）。
+- **回覆格式：純文字**，每站三行：站名（去掉 `YouBike2.0_` 前綴）＋行政區（＋距離）、狀態、資料時間。
+  - 有效：可借／可還數量；過期（`stale`）：數量標為「最後已知」並標註「資料可能過時，非即時」，搭配資料時間，
+    不當作即時可借／可還資訊；暫停營運：只顯示「暫停營運」；
+    其他無效原因：不顯示數量（數值不可信），顯示「資料異常」。
+  - 資料時間用 `info_time`（缺少時用 `slot_time`），以臺灣時間顯示；不是今天時加上日期。
+    臺灣沒有夏令時間，固定 UTC+8，不依賴 `zoneinfo`（Windows 沒有內建時區資料庫）。
+  - 超過 30 分鐘沒有快照的站，Repository 不回傳（不以舊資料補位），使用者看到的是「找不到」。
+  - 回覆超過 LINE 上限 5,000 字時截斷；以 UTF-16 code unit 計算（`truncate_utf16`，review-fixes），站名含 emoji 時也不超過上限。
+- **以 review-fixes 為基礎**：Reply API 沿用 `REPLY_TIMEOUT_S`、body 以 `read_body_limited()` 讀取；
+  LINE-0 的 `build_echo_text` 移除，review-fixes 的 emoji 回覆測試改為「含 emoji 的站名」。
+- **錯誤**：資料庫無法使用 → 「查詢服務暫時無法使用」；其他非預期錯誤 → 「查詢時發生錯誤」。只記例外類型，HTTP 仍回 200。
+  查詢與回覆在同一個執行緒池工作中完成，不卡住事件迴圈。
+- **日誌**：另外不記錄位置座標（與訊息內容同樣視為個資）。
+- **重新套用**（2026-11-29）：原 patch 以 `3e69f84` 產生；`60dcdc2` 修改 `read_body_limited` 的位置與本 patch 刪除 `build_echo_text` 相鄰，
+  以三方合併套用，程式邏輯沒有衝突，只有本文件「下一步」需手動合併。
+- **測試**：`tests/test_line_commands.py` 48 項（說明與輸入限制、站號與退回搜尋、搜尋、台／臺互換、定位、狀態呈現、時間與跨日）；
+  `tests/test_line_webhook.py` 改為 58 項（review-fixes 之後；新增貼圖與圖片的固定提示、站名與位置查詢經 webhook、
+  資料庫錯誤與非預期錯誤的固定回覆、極長站名與含 emoji 站名的截斷、日誌不含座標）。突變測試：改半徑、拿掉過期標註、無效時仍顯示數量、時區改 UTC、拿掉長度限制、
+  不去前綴、站號查無不退回搜尋、資料庫錯誤分類、非文字訊息不回覆、日誌寫例外內容、不截斷，各至少 1 項失敗。
+  2026-11-29 補強的突變測試：拿掉互換、有結果也互換、只做單向互換、例外時也重試、標題改用互換後的字、
+  拿掉「最後已知」、拿掉「非即時」，各至少 1 項失敗。
+- **VM 部署與手機實測**：等 API-3 收尾 D-4 閒置測試完成後再做。LINE 金鑰放 `/etc/youbike/api.env`（root:root、600），
+  不進 Git、日誌、shell history 或診斷輸出；Webhook 改為 `https://youbike-data-mvp.duckdns.org/line/webhook`。
+
 ---
 
 ## 下一步
@@ -579,7 +618,7 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 
 1. **API-3 收尾（VM）**：部署 `MemorySwapMax=0`、15 分鐘診斷＋與 4C 重疊的壓測、閒置測試，依結案門檻結案
    （API-3b 已於 2026-11-28 上線；驗收第 7 項與 `EXPLAIN ANALYZE` 已完成）。
-2. **LINE Bot**：`webhookEventId` 冪等、定位查詢、固定指令；限流與額度（簽章驗證與文字回覆已在 LINE-0 完成）。
+2. **LINE Bot**：`webhookEventId` 冪等；限流與額度（簽章驗證在 LINE-0、固定指令與定位查詢在 LINE-1 完成）。
    個資處理（2026-11-23 決定）：
    - **migration `002` 建表時，LINE userId 一律存 HMAC 值、不存原始值**，並設定保存期限（期限與清理方式建表時決定）。
      建議（建表時確認）：資料表用的 HMAC 金鑰與日誌用的衍生金鑰分開管理（例如獨立環境變數），
@@ -589,4 +628,4 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
    且不送出 LINE userId。
 
 已決定、不再列為待辦：擷取排程執行環境與原始檔儲存位置（A1、A2：GCP e2-micro、VM 持久磁碟）、
-4C-2、4C-3、D1（2026-11-22 完成）、API-1、API-2a、API-2b（2026-11-22 完成）、LINE-0 程式與測試（2026-11-24；LINE 後台與手機實測待本機驗收）。
+4C-2、4C-3、D1（2026-11-22 完成）、API-1、API-2a、API-2b（2026-11-22 完成）、LINE-0、LINE-1 程式與測試（2026-11-24、2026-11-29；VM 部署與手機實測待 D-4 後）。

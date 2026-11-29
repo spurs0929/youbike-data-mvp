@@ -7,7 +7,8 @@
 環境變數：
 - YOUBIKE_DATABASE_URL（必要）：與 4C 相同，VM 上為 postgresql:///youbike（Unix socket＋peer 驗證）。
   未設定或空白時，create_production_app() 直接丟 MissingConfigError，app 不會啟動。
-- LINE_CHANNEL_SECRET、LINE_CHANNEL_ACCESS_TOKEN（LINE-0）：兩個都有設定時 /line/webhook 才會處理請求；
+- LINE_CHANNEL_SECRET、LINE_CHANNEL_ACCESS_TOKEN（LINE-0）：兩個都有設定時 /line/webhook 才會處理請求
+  （LINE-1 起以同一個 repository 回答站名、站號與位置查詢）；
   任一個未設定或空白時 webhook 一律回 503（fail closed），查詢 API 照常運作，啟動時寫一筆 WARNING。
 
 連線池（psycopg_pool）：
@@ -101,7 +102,7 @@ def create_app_with_pool(
             await run_in_threadpool(pool.close)
 
     app = create_app(repository, readiness_check=repository.ping, lifespan=lifespan)
-    app.include_router(create_line_router(line_config))
+    app.include_router(create_line_router(line_config, repository=repository))
     app.state.pool = pool
     return app
 
