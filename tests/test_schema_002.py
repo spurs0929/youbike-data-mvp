@@ -13,7 +13,7 @@
 每個測試使用不同的日期與使用者，結束時刪除自己寫入的列。
 
 本檔的冪等插入、狀態轉移與額度扣除 SQL（INSERT_EVENT、TO_PROCESSING、FINISH、EXPIRE_OPEN、
-take_quota、consume_quota）是設計文件第二節的契約，從 src/line_store.py 匯入，與 webhook 用的是同一份。
+take_quota）是設計文件第二節的契約，從 src/line_store.py 匯入，與 webhook 用的是同一份。
 檔案最後一節另以 PooledLineEventStore（連線池＋預設唯讀交易）驗證 webhook 實際走的路徑。
 """
 
@@ -35,7 +35,6 @@ from line_store import (
     TO_PROCESSING,
     PooledLineEventStore,
     QuotaExhausted,
-    consume_quota,
     take_quota,
 )
 from repository import RepositoryUnavailableError
@@ -211,6 +210,22 @@ class Worker(threading.Thread):
 # ---------------------------------------------------------------------------
 # 輔助函式（契約 SQL 本身在 src/line_store.py）
 # ---------------------------------------------------------------------------
+
+
+def consume_quota(conn, day, user_hash, global_limit, user_limit):
+    """併發測試用：在連線自己的交易中扣一次並提交（正式程式用 PooledLineEventStore.consume_quota）。
+
+    成功回傳 ("ok", 全站, 個人)；額度已滿則回滾並回傳 (scope, None, None)。
+    """
+    try:
+        global_calls, user_calls = take_quota(
+            conn, day, user_hash, global_limit, user_limit
+        )
+    except QuotaExhausted as exc:
+        conn.rollback()
+        return exc.scope, None, None
+    conn.commit()
+    return "ok", global_calls, user_calls
 
 
 def usage(conn, day, user_hash):
@@ -908,3 +923,124 @@ def test_pooled_store_missing_table_is_not_reported_as_unavailable(schema):
         pytest.raises(errors.UndefinedTable),
     ):
         PooledLineEventStore(pool).record("01NOTABLE", None, "follow", False)
+
+
+def test_pooled_store_connection_is_clean_after_constraint_violation(
+    readonly_pool, cleanup
+):
+    """寫入違反約束（交易回滾）後，同一條連線歸還時仍是唯讀預設，下一次寫入正常。"""
+    store = PooledLineEventStore(readonly_pool)
+    with pytest.raises(errors.CheckViolation):
+        store.record(
+            _new_event_id(cleanup), "X", "message", False
+        )  # user_hash 格式錯誤
+    with readonly_pool.connection() as c:
+        assert c.read_only is None
+        assert c.execute("SHOW transaction_read_only").fetchone() == ("on",)
+    assert store.record(_new_event_id(cleanup), HASH_A, "message", False) is True
+
+
+def test_pooled_store_connection_is_clean_after_statement_timeout(
+    readonly_pool, cleanup
+):
+    """交易中查詢逾時（QueryCanceled）後，同一條連線歸還時仍是唯讀預設，下一次寫入正常。"""
+    store = PooledLineEventStore(readonly_pool)
+
+    def slow(conn):
+        conn.execute("SET LOCAL statement_timeout = '100ms'")
+        conn.execute("SELECT pg_sleep(2)")
+
+    with pytest.raises(errors.QueryCanceled):
+        store._write(slow)
+    with readonly_pool.connection() as c:
+        assert c.read_only is None
+        assert c.execute("SHOW transaction_read_only").fetchone() == ("on",)
+        assert c.execute("SHOW statement_timeout").fetchone() != ("100ms",)
+    assert store.record(_new_event_id(cleanup), HASH_A, "message", False) is True
+
+
+# ---------------------------------------------------------------------------
+# PooledLineEventStore.consume_quota：交易由 store 管理（webhook／LLM 用的介面）
+# ---------------------------------------------------------------------------
+
+
+def test_pooled_consume_quota_counts_and_rolls_back_both_sides(
+    readonly_pool, schema, cleanup
+):
+    store = PooledLineEventStore(readonly_pool)
+    day = _unique_day(cleanup)
+    first = store.consume_quota(day, HASH_A, global_limit=100, user_limit=2)
+    assert (first.status, first.global_calls, first.user_calls) == ("ok", 1, 1)
+    assert first.allowed
+    assert store.consume_quota(day, HASH_A, 100, 2).user_calls == 2
+    exhausted = store.consume_quota(day, HASH_A, 100, 2)
+    assert (exhausted.status, exhausted.global_calls, exhausted.user_calls) == (
+        "user",
+        None,
+        None,
+    )
+    assert not exhausted.allowed
+    # 個人已滿：全站那一筆一起回滾
+    with psycopg.connect(DB_URL, autocommit=True) as c:
+        c.execute(f'SET search_path TO "{schema}"')
+        assert usage(c, day, HASH_A) == (2, 2)
+
+
+def test_pooled_consume_quota_global_exhausted_creates_no_user_row(
+    readonly_pool, schema, cleanup
+):
+    store = PooledLineEventStore(readonly_pool)
+    day = _unique_day(cleanup)
+    assert store.consume_quota(day, HASH_A, global_limit=1, user_limit=5).allowed
+    assert store.consume_quota(day, HASH_B, 1, 5).status == "global"
+    with psycopg.connect(DB_URL, autocommit=True) as c:
+        c.execute(f'SET search_path TO "{schema}"')
+        assert usage(c, day, HASH_B) == (1, None)
+    # 額度不足的交易回滾後，連線仍是唯讀預設
+    with readonly_pool.connection() as c:
+        assert c.read_only is None
+        assert c.execute("SHOW transaction_read_only").fetchone() == ("on",)
+
+
+def test_pooled_consume_quota_concurrent_never_exceeds_limit(schema, cleanup):
+    """6 個執行緒經由連線池（6 條連線、預設唯讀交易）同時扣同一位使用者，上限 3：恰好 3 次成功。"""
+    from psycopg_pool import ConnectionPool
+
+    day = _unique_day(cleanup)
+    options = (
+        f"-c search_path={schema} -c default_transaction_read_only=on"
+        f" -c lock_timeout={LOCK_TIMEOUT} -c statement_timeout={STATEMENT_TIMEOUT}"
+    )
+    with ConnectionPool(
+        DB_URL, min_size=6, max_size=6, timeout=10, kwargs={"options": options}
+    ) as pool:
+        pool.wait(timeout=10)
+        store = PooledLineEventStore(pool)
+        barrier = threading.Barrier(6, timeout=WAIT_SECONDS)
+
+        def attempt(_):
+            barrier.wait()
+            return store.consume_quota(day, HASH_A, global_limit=100, user_limit=3)
+
+        workers = [Worker(attempt, None) for _ in range(6)]
+        for w in workers:
+            w.start()
+        results = [w.finish() for w in workers]
+    assert sorted(r.status for r in results) == ["ok"] * 3 + ["user"] * 3
+    assert sorted(r.user_calls for r in results if r.allowed) == [1, 2, 3]
+    with psycopg.connect(DB_URL, autocommit=True) as c:
+        c.execute(f'SET search_path TO "{schema}"')
+        assert usage(c, day, HASH_A) == (3, 3)
+
+
+@pytest.mark.parametrize(
+    "user_hash, global_limit, user_limit",
+    [("", 1, 1), (None, 1, 1), (HASH_A, -1, 1), (HASH_A, 1, -1)],
+)
+def test_pooled_consume_quota_rejects_invalid_arguments(
+    readonly_pool, user_hash, global_limit, user_limit
+):
+    with pytest.raises(ValueError):
+        PooledLineEventStore(readonly_pool).consume_quota(
+            DAY, user_hash, global_limit, user_limit
+        )

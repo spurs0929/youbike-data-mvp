@@ -259,7 +259,7 @@ def test_role_check_sql_is_read_only():
     # 檢查腳本只能查詢：每個敘述都以 SELECT 或 WITH 開頭；
     # 唯一的例外是不通過時讓 psql 非零結束的 DO 區塊，裡面只有 RAISE EXCEPTION
     queries, blocks = _role_check_statements()
-    assert len(queries) == 10  # 8 項檢查＋info＋總結
+    assert len(queries) == 11  # 9 項檢查＋info＋總結
     for statement in queries:
         assert statement.split()[0].upper() in {"SELECT", "WITH"}, statement
     assert len(blocks) == 1
@@ -275,8 +275,8 @@ def test_role_check_sql_exits_non_zero_when_any_check_fails():
     assert lines.index("\\set ON_ERROR_STOP on") < next(
         i for i, line in enumerate(lines) if line.startswith("SELECT")
     )
-    # 8 項檢查各自存進 c1_～c8_，總結要把 8 項全部 AND 起來
-    for n in range(1, 9):
+    # 9 項檢查各自存進 c1_～c9_，總結要把 9 項全部 AND 起來
+    for n in range(1, 10):
         assert f"\\gset c{n}_" in lines
         assert f":'c{n}_ok'::boolean" in text
     assert "\\if :all_ok" in lines
@@ -293,25 +293,48 @@ def test_role_check_sql_covers_effective_privileges():
         "aclexplode",  # PUBLIC 授權
         "has_schema_privilege",
         "has_database_privilege",
+        "has_any_column_privilege",  # 欄位層級授權（第 9 項）
     ):
         assert needle in text
 
 
-def test_role_check_sql_expects_exact_table_privileges():
-    # 第 3 項必須是完整清單的等值比較：多一項（例如 DELETE）或少一項（例如 UPDATE）都算 f
-    text = _read("api-db-role-check.sql")
-    match = re.search(r"= ARRAY\[(.*?)\] AS ok", text, flags=re.DOTALL)
-    assert match, "第 3 項沒有用完整清單比較"
-    expected = re.findall(r"'([^']+)'", match.group(1))
+def _expected_privileges():
     line = [
         f"{table}:{priv}"
         for table in sorted(LINE_TABLES.split(", "))
         for priv in ("INSERT", "SELECT", "UPDATE")
     ]
-    assert expected == sorted(
+    return sorted(
         ["fetch_batches:SELECT", "station_snapshots:SELECT", "stations:SELECT", *line]
     )
+
+
+def _check_block(text, item, gset):
+    return text[text.index(f"SELECT '{item}'") : text.index(f"\\gset {gset}")]
+
+
+@pytest.mark.parametrize(
+    "item, gset", [("table_privileges", "c3_"), ("column_privileges", "c9_")]
+)
+def test_role_check_sql_expects_exact_privileges(item, gset):
+    # 第 3、9 項必須是完整清單的等值比較：多一項（例如 DELETE）或少一項（例如 UPDATE）都算 f
+    block = _check_block(_read("api-db-role-check.sql"), item, gset)
+    match = re.search(r"= ARRAY\[(.*?)\] AS ok", block, flags=re.DOTALL)
+    assert match, f"{item} 沒有用完整清單比較"
+    expected = re.findall(r"'([^']+)'", match.group(1))
+    assert expected == _expected_privileges()
     assert not any(p.endswith((":DELETE", ":TRUNCATE")) for p in expected)
+
+
+def test_role_check_sql_checks_column_level_write_privileges():
+    # 第 9 項：has_any_column_privilege 必須涵蓋 INSERT、UPDATE、REFERENCES（欄位層級可授權的寫入類權限）
+    text = _read("api-db-role-check.sql")
+    start = text.index("-- 9. 欄位層級")
+    block = text[start : text.index("\\gset c9_")]
+    assert "has_any_column_privilege('youbike_api', c.oid, p.priv)" in block
+    privs = re.search(r"unnest\(ARRAY\[(.*?)\]\)", block).group(1)
+    for priv in ("SELECT", "INSERT", "UPDATE", "REFERENCES"):
+        assert f"'{priv}'" in privs
 
 
 def test_role_check_sql_reports_delete_and_truncate_separately():

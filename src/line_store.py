@@ -8,8 +8,15 @@
   `youbike_api` 角色預設唯讀交易（deploy/api-db-role.sql），寫入時必須明確開讀寫交易；
   交易結束後把連線的 read_only 還原為 None，歸還後其他查詢仍是預設的唯讀交易。
 - `InMemoryLineEventStore`：測試用，不需要資料庫，狀態轉移規則與 SQL 相同。
-- `take_quota`、`consume_quota`：個人／全站每日額度的原子扣除（固定先全站、再個人）。
-  LINE-2b 只把 SQL 搬到這裡；接進 LLM 路徑在之後的步驟。
+- 每日額度：`take_quota(conn, …)` 在呼叫端的交易內原子扣除（固定先全站、再個人）；
+  `LineEventStore.consume_quota(…)` 是給 webhook／LLM 用的完整一次扣除，交易由 store 統一管理：
+  PostgreSQL 版以 `_write()` 包 `take_quota`，額度不足時 `QuotaExhausted` 讓交易回滾，在交易外轉成結果。
+  不在 `conn.transaction()` 區塊內呼叫 commit()／rollback()（psycopg 不允許）。
+  額度日期以 `taipei_date()` 計算（Asia/Taipei）。介面已完成，接進 LLM 路徑在 LLM 階段。
+
+處理保證：at-most-once。每個 webhookEventId 最多處理一次（主鍵擋重送）；不保證 exactly-once，
+也不保證每個事件都處理成功：程序在處理途中中斷、或狀態逾時改為 failed 的事件不會重試
+（LINE 後台的 Webhook redelivery 也維持關閉）。
 
 狀態：received → processing → done／failed。done、failed 為終止狀態，所有 UPDATE 都以
 `WHERE … AND status = …` 條件式更新，晚到的寫入不會覆蓋終止狀態；影響 0 列時回傳 False，由呼叫端寫日誌。
@@ -23,9 +30,11 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Protocol, runtime_checkable
 
+from line_commands import TAIPEI
 from repository import run_on_pool
 
 # ---------------------------------------------------------------- 常數
@@ -89,10 +98,42 @@ _USER_TAKE = """
 """
 
 
+QUOTA_OK = "ok"
+QUOTA_GLOBAL = "global"
+QUOTA_USER = "user"
+
+
 class QuotaExhausted(Exception):
     def __init__(self, scope: str):
         super().__init__(scope)
-        self.scope = scope  # "global" 或 "user"
+        self.scope = scope  # QUOTA_GLOBAL 或 QUOTA_USER
+
+
+@dataclass(frozen=True)
+class QuotaDecision:
+    """一次額度扣除的結果。status 為 ok 時兩個計數是扣除後的值；額度已滿時兩者為 None、兩邊都沒有扣。"""
+
+    status: str  # QUOTA_OK、QUOTA_GLOBAL（全站已滿）、QUOTA_USER（個人已滿）
+    global_calls: int | None = None
+    user_calls: int | None = None
+
+    @property
+    def allowed(self) -> bool:
+        return self.status == QUOTA_OK
+
+
+def taipei_date(now: datetime) -> date:
+    """每日額度的日期（Asia/Taipei，設計定版第七節）。now 必須帶時區，避免把 UTC 誤當臺灣時間。"""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now 必須是帶時區的 datetime")
+    return now.astimezone(TAIPEI).date()
+
+
+def _check_quota_args(user_hash: str, global_limit: int, user_limit: int) -> None:
+    if not user_hash:
+        raise ValueError("扣額度需要 user_hash（沒有 userId 的事件不呼叫 LLM）")
+    if global_limit < 0 or user_limit < 0:
+        raise ValueError("額度上限不可為負數")
 
 
 def take_quota(conn, day: date, user_hash: str, global_limit: int, user_limit: int):
@@ -106,23 +147,6 @@ def take_quota(conn, day: date, user_hash: str, global_limit: int, user_limit: i
     if user_row is None:
         raise QuotaExhausted("user")
     return row[0], user_row[0]
-
-
-def consume_quota(conn, day: date, user_hash: str, global_limit: int, user_limit: int):
-    """完整的一次扣除：成功提交並回傳 ("ok", 全站, 個人)；額度已滿則回滾並回傳 (scope, None, None)。
-
-    conn 必須處於可寫入的交易狀態（以 youbike_api 連線時要先設 read_only = False）；
-    接進 LLM 路徑時由 PooledLineEventStore 包裝（之後的步驟）。
-    """
-    try:
-        global_calls, user_calls = take_quota(
-            conn, day, user_hash, global_limit, user_limit
-        )
-    except QuotaExhausted as exc:
-        conn.rollback()
-        return exc.scope, None, None
-    conn.commit()
-    return "ok", global_calls, user_calls
 
 
 # ---------------------------------------------------------------- 介面
@@ -146,6 +170,12 @@ class LineEventStore(Protocol):
 
     def expire_open(self) -> int:
         """received／processing 超過 5 分鐘的事件改為 failed，回傳筆數（清理工作使用）。"""
+        ...
+
+    def consume_quota(
+        self, day: date, user_hash: str, global_limit: int, user_limit: int
+    ) -> QuotaDecision:
+        """扣一次個人與全站額度（同一個交易，固定先全站、再個人）；任一邊已滿則兩邊都不扣。"""
         ...
 
 
@@ -202,6 +232,19 @@ class PooledLineEventStore:
     def expire_open(self) -> int:
         return self._write(lambda conn: conn.execute(EXPIRE_OPEN).rowcount)
 
+    def consume_quota(
+        self, day: date, user_hash: str, global_limit: int, user_limit: int
+    ) -> QuotaDecision:
+        _check_quota_args(user_hash, global_limit, user_limit)
+        try:
+            # QuotaExhausted 從 transaction() 區塊丟出 → 整個交易回滾（兩邊都不扣），再在交易外轉成結果
+            global_calls, user_calls = self._write(
+                lambda conn: take_quota(conn, day, user_hash, global_limit, user_limit)
+            )
+        except QuotaExhausted as exc:
+            return QuotaDecision(exc.scope)
+        return QuotaDecision(QUOTA_OK, global_calls, user_calls)
+
 
 # ---------------------------------------------------------------- 記憶體（測試用）
 
@@ -217,6 +260,8 @@ class InMemoryLineEventStore:
         self._clock = clock
         self._lock = threading.Lock()
         self.events: dict[str, dict] = {}
+        self.global_usage: dict[date, int] = {}
+        self.user_usage: dict[tuple[date, str], int] = {}
 
     def record(
         self, event_id: str, user_hash: str | None, event_type: str, is_redelivery: bool
@@ -264,6 +309,21 @@ class InMemoryLineEventStore:
                     row["updated_at"] = now
                     count += 1
             return count
+
+    def consume_quota(
+        self, day: date, user_hash: str, global_limit: int, user_limit: int
+    ) -> QuotaDecision:
+        _check_quota_args(user_hash, global_limit, user_limit)
+        with self._lock:
+            global_calls = self.global_usage.get(day, 0)
+            if global_calls >= global_limit:
+                return QuotaDecision(QUOTA_GLOBAL)
+            user_calls = self.user_usage.get((day, user_hash), 0)
+            if user_calls >= user_limit:
+                return QuotaDecision(QUOTA_USER)
+            self.global_usage[day] = global_calls + 1
+            self.user_usage[(day, user_hash)] = user_calls + 1
+            return QuotaDecision(QUOTA_OK, global_calls + 1, user_calls + 1)
 
     def status_of(self, event_id: str) -> str | None:
         with self._lock:

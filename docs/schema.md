@@ -509,6 +509,11 @@ Redis 方案與 PostgreSQL-only 方案共用；PostgreSQL 版限流表只在選�
 **冪等**：`INSERT … ON CONFLICT (webhook_event_id) DO NOTHING RETURNING …`，沒有回傳列就是重送，直接略過。
 重送一律由主鍵擋下，不會因為狀態是 `failed` 而重新處理。
 
+**處理保證：at-most-once。** 每個 `webhook_event_id` 最多處理一次；不保證 exactly-once，也不保證每個事件都處理成功。
+程序在 `record` 與 `processing` 之間、或處理途中中斷，事件會在 5 分鐘後改為 `failed`，不重試
+（LINE 後台的 Webhook redelivery 也維持關閉）。MVP 不為此引入佇列或 Outbox。
+`failed` 的 5 分鐘逾時只修正資料庫狀態，**不會中止仍在執行的工作**；LLM 的請求逾時與整體處理時間上限另外設定（LLM 階段）。
+
 **狀態轉移**（只用條件式 UPDATE；`done`、`failed` 為終止狀態，任何 UPDATE 都不會比對到）：
 
 | 轉移 | 條件 |
@@ -524,13 +529,16 @@ Redis 方案與 PostgreSQL-only 方案共用；PostgreSQL 版限流表只在選�
 | `line_user_daily_usage` | `(usage_date, user_hash)` | `llm_calls integer`、`tokens_used bigint`：皆 NOT NULL、預設 0、`>= 0` |
 | `line_global_daily_usage` | `usage_date` | 同上 |
 
-- `usage_date` 由程式以 Asia/Taipei 日期計算後傳入。
+- `usage_date` 由程式以 Asia/Taipei 日期計算後傳入（`line_store.taipei_date()`）。
 - `tokens_used` 供 LLM 階段的 token 結算（v1.4 8.6.4），LINE-2a 只建立欄位。
 - **原子扣除**（一個交易，固定先全站、再個人）：
   1. `INSERT` 全站列 `ON CONFLICT DO NOTHING` → `UPDATE … SET llm_calls = llm_calls + 1 WHERE … AND llm_calls < 全站上限 RETURNING`，0 列 → 回滾。
   2. `INSERT` 個人列 `ON CONFLICT DO NOTHING` → 同樣的條件式 `UPDATE`，0 列 → 回滾（全站那一筆一起回滾）。
   - 所有交易都先鎖全站列，因此不會互相等待形成死結；同一天的扣除在全站列上排隊。
   - 額度已滿時兩邊都不扣；全站已滿時不會建立個人列。
+- **程式介面**：`PooledLineEventStore.consume_quota(day, user_hash, 全站上限, 個人上限)` 回傳 `QuotaDecision`
+  （`ok`／`global`／`user`）。交易由 store 的 `_write()`（`BEGIN READ WRITE`）統一管理：額度不足時 `QuotaExhausted`
+  從交易區塊丟出、整筆回滾，再在交易外轉成結果；不在交易區塊內呼叫 `commit()`／`rollback()`。
 
 ---
 

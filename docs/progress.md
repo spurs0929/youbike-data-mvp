@@ -4,11 +4,11 @@
 整體架構與後續規劃以「YouBike 2.0 專案設計定版 v1.3」為準，本文件只記錄已實作的部分。
 
 - 最後更新：2026-11-29
-- 測試數量：835 項（transform 28、collect 39、schema 61、schema_002 56、migration_files 8、check_health 13、snapshot 100、
+- 測試數量：858 項（transform 28、collect 39、schema 61、schema_002 65、migration_files 8、check_health 13、snapshot 100、
   snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 86、line_commands 48、
-  line_store 14、deploy_api 47）。
-  未設定測試資料庫時 Linux 為 648 passed、187 skipped（schema、schema_002、snapshot_job_db、repository_db、api_db 共 187 項需要資料庫）；
-  Windows 本機另有 3 項 skip，預期為 645 passed、190 skipped。
+  line_store 26、deploy_api 49）。
+  未設定測試資料庫時 Linux 為 662 passed、196 skipped（schema、schema_002、snapshot_job_db、repository_db、api_db 共 196 項需要資料庫）；
+  Windows 本機另有 3 項 skip，預期為 659 passed、199 skipped。
 
 ---
 
@@ -673,6 +673,33 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
   金鑰下限改 16 bytes、`user_hash` 只取 16 碼、事件類型不截斷、不檢查事件 ID 長度、不呼叫 `mark_processing`、不接住 `finish` 的錯誤、
   不讀 `isRedelivery`、app_main 不傳金鑰、`PoolClosed` 不轉換。共 20 項，各至少 1 項測試失敗。
 
+### LINE-2b（第二步）：額度扣除介面與審查修正（2026-11-29，只改 repo，VM 未變更）
+
+外部靜態審查（GPT，對 `e22d8ef`、`4973b91`）7 項經複核全部成立，無 P0；本次處理其中與限流無關的 4 項，其餘排入 12/1 與 LLM 階段。
+
+- **額度介面**（審查第 7 項）：`LineEventStore.consume_quota()`，回傳 `QuotaDecision`（`ok`／`global`／`user`）。
+  PostgreSQL 版以 `_write()` 包 `take_quota()`：交易由 store 統一管理，`QuotaExhausted` 讓交易回滾後在交易外轉成結果，
+  不在 `conn.transaction()` 內 commit／rollback。原本自行 commit 的 `consume_quota(conn)` 移回 `tests/test_schema_002.py`，
+  只供 SQL 層的併發測試使用。記憶體版規則相同。`taipei_date()` 以 Asia/Taipei 計算額度日期（不接受不帶時區的時間）。
+  **尚未接進 webhook**：LLM 路徑出現時才呼叫。
+- **連線還原測試**（審查第 5 項）：CheckViolation、`statement_timeout` 逾時之後，同一條連線歸還時 `read_only` 為 `None`、
+  `transaction_read_only = on`，下一次寫入正常（以 `max_size=1`、預設唯讀交易的連線池驗證）。
+- **權限檢查第 9 項 `column_privileges`**（審查第 6 項）：`has_table_privilege()` 查不到欄位層級授權
+  （實測 `GRANT UPDATE (station_name) ON stations` 時原本 8 項仍全 `t`、結束代碼 0）。第 9 項以 `has_any_column_privilege()`
+  查 SELECT、INSERT、UPDATE、REFERENCES，必須完全等於第 3 項的清單。實測（PostgreSQL 16.15，`youbike_api`）：正常 9 項 `t`、結束代碼 0；
+  分別多給 `UPDATE (station_name) ON stations`、`INSERT (fetched_at) ON fetch_batches`、`REFERENCES (station_id) ON stations`、
+  `SELECT (station_id) ON station_hourly_stats` 時結束代碼皆為 3。
+- **文件**（審查第 1、4 項）：`docs/schema.md` 註明 at-most-once，以及 5 分鐘逾時不會中止仍在執行的工作。
+- **測試**：`test_line_store.py` 14 → 26 項；`test_schema_002.py` 56 → 65 項（錯誤後連線還原 2 項、`PooledLineEventStore.consume_quota`
+  含 6 執行緒併發與參數檢查 7 項）；`test_deploy_api.py` 47 → 49 項。以真正的 `youbike_api` 角色實測 `consume_quota`：扣除、個人已滿、
+  全站已滿皆正確，結束後連線仍為唯讀。
+- **突變測試**：額度在交易內 commit、不經 `_write()`（沒有 READ WRITE）、額度不足一律回報 user、記憶體版全站上限差一、
+  記憶體版個人已滿仍扣全站、`taipei_date` 不轉時區、接受不帶時區的時間、不檢查 user_hash、不檢查個人上限為負、
+  第 9 項漏查 INSERT、總結漏第 9 項、第 9 項改用 `has_table_privilege`。共 12 項，各至少 1 項測試失敗。
+- **排入之後的審查項目**：第 2 項（DB 寫入失敗時的固定回覆不受冪等保護：接受，事件紀錄寫入失敗的日誌加節流）、
+  第 3 項（每個事件一行 `outcome=`，修正查詢錯誤被記成「回覆失敗」的標籤）→ 12/1 與限流一起；
+  第 4 項（OpenAI client 明確設定 `timeout`、`max_retries`，整個事件的處理時間預算遠小於 reply token 的 1 分鐘）→ LLM 開工時定為常數。
+
 ---
 
 ## 下一步
@@ -681,7 +708,7 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 
 1. **API-3 收尾（VM）**：部署 `MemorySwapMax=0`、15 分鐘診斷＋與 4C 重疊的壓測、閒置測試，依結案門檻結案
    （API-3b 已於 2026-11-28 上線；驗收第 7 項與 `EXPLAIN ANALYZE` 已完成）。
-2. **LINE Bot**：額度接進 LLM 路徑、限流（Redis 優先、PostgreSQL-only 備援，部署前依設計文件第九節決定）、
+2. **LINE Bot**：額度接進 LLM 路徑（介面已完成）、限流（Redis 優先、PostgreSQL-only 備援，部署前依設計文件第九節決定）、
    清理排程（含逾時事件改 failed）、`/ready/line`、歡迎訊息、VM 部署；資料表與權限在 LINE-2a、`webhookEventId` 冪等與事件狀態在
    LINE-2b 完成（簽章驗證在 LINE-0、固定指令與定位查詢在 LINE-1 完成）。
    個資處理（2026-11-23 決定）：
