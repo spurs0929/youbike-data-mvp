@@ -348,6 +348,27 @@ class PostgresStationRepository:
         return results[:limit]
 
 
+def run_on_pool(pool, action: Callable):
+    """向連線池借一條連線執行 action(conn)，結束時（包含例外）歸還。
+
+    連不到資料庫的錯誤轉成 RepositoryUnavailableError（規則見 PooledStationRepository）；
+    其他錯誤照原樣丟出。PooledStationRepository 與 line_store.PooledLineEventStore 共用。
+    """
+    import psycopg
+    from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
+
+    try:
+        with pool.connection() as conn:
+            try:
+                return action(conn)
+            except psycopg.OperationalError as exc:
+                if conn.broken or conn.closed:
+                    raise RepositoryUnavailableError(UNAVAILABLE_MESSAGE) from exc
+                raise
+    except (PoolTimeout, PoolClosed, TooManyRequests) as exc:
+        raise RepositoryUnavailableError(UNAVAILABLE_MESSAGE) from exc
+
+
 class PooledStationRepository:
     """以 psycopg_pool 連線池查詢；查詢內容與 PostgresStationRepository 相同（API-2b）。
 
@@ -368,19 +389,7 @@ class PooledStationRepository:
         self._clock = clock
 
     def _run(self, action: Callable):
-        import psycopg
-        from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
-
-        try:
-            with self._pool.connection() as conn:
-                try:
-                    return action(conn)
-                except psycopg.OperationalError as exc:
-                    if conn.broken or conn.closed:
-                        raise RepositoryUnavailableError(UNAVAILABLE_MESSAGE) from exc
-                    raise
-        except (PoolTimeout, PoolClosed, TooManyRequests) as exc:
-            raise RepositoryUnavailableError(UNAVAILABLE_MESSAGE) from exc
+        return run_on_pool(self._pool, action)
 
     def _repository(self, conn) -> PostgresStationRepository:
         return PostgresStationRepository(conn, clock=self._clock)

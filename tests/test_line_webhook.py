@@ -1,6 +1,6 @@
-"""Tests for src/line_webhook.py（LINE-0）與 app_main 的 webhook 掛載。
+"""Tests for src/line_webhook.py（LINE-0～LINE-2b）與 app_main 的 webhook 掛載。
 
-不連網、不需要資料庫（站點查詢用 InMemoryStationRepository）：
+不連網、不需要資料庫（站點查詢用 InMemoryStationRepository，事件冪等用 InMemoryLineEventStore）：
 - 簽章由測試自己用 HMAC-SHA256＋base64 計算（與 LINE 平台相同的算法），
   再交給 SDK 的 WebhookParser 驗證。
 - 回覆以 reply_func 注入假函式；SDK 回覆路徑另以替換 RESTClientObject.request 檢查送出的 HTTP 請求。
@@ -32,6 +32,7 @@ from line_commands import (
     UNAVAILABLE_TEXT,
     UNSUPPORTED_TEXT,
 )
+from line_store import InMemoryLineEventStore
 from line_webhook import (
     MAX_BODY_BYTES,
     MAX_TEXT_LENGTH,
@@ -44,8 +45,10 @@ from line_webhook import (
     make_sdk_reply,
     read_body_limited,
     read_line_config,
+    read_user_hash_key,
     truncate_reply,
     truncate_utf16,
+    user_hash,
     user_log_id,
     utf16_length,
 )
@@ -61,6 +64,8 @@ CONFIG = LineConfig(channel_secret=SECRET, channel_access_token=TOKEN)
 USER_ID = "U0123456789abcdef0123456789abcdef"
 NOW = datetime(2026, 11, 23, 7, 0, tzinfo=timezone.utc)  # 臺灣時間 15:00
 SLOT = NOW - timedelta(minutes=5)
+USER_HASH_KEY_HEX = "0f" * 32  # 32 bytes，測試專用
+USER_HASH_KEY = bytes.fromhex(USER_HASH_KEY_HEX)
 
 
 def station(station_id, name, lat=25.0330, lng=121.5654, **overrides):
@@ -152,13 +157,22 @@ class SpyReply:
             raise self.fail_on[reply_token]
 
 
-def make_client(config=CONFIG, reply=None, repository=None):
+def make_client(
+    config=CONFIG, reply=None, repository=None, store=None, key=USER_HASH_KEY
+):
     if repository is None:
         repository = InMemoryStationRepository(STATIONS)
+    if store is None:
+        store = InMemoryLineEventStore(clock=lambda: NOW)
     app = FastAPI()
     app.include_router(
         create_line_router(
-            config, repository=repository, reply_func=reply, clock=lambda: NOW
+            config,
+            repository=repository,
+            event_store=store,
+            user_hash_key=key,
+            reply_func=reply,
+            clock=lambda: NOW,
         )
     )
 
@@ -584,6 +598,260 @@ def test_read_body_limited_accepts_exactly_limit():
     assert asyncio.run(read_body_limited(FakeRequest(), 25)) == b"x" * 20 + b"y" * 5
 
 
+# ================================================================ 冪等與事件狀態（LINE-2b）
+
+
+class RecordingRepository(InMemoryStationRepository):
+    """記錄是否被查詢過。"""
+
+    def __init__(self, stations=STATIONS):
+        super().__init__(stations)
+        self.queries = 0
+
+    def search_by_name(self, keyword, limit=10):
+        self.queries += 1
+        return super().search_by_name(keyword, limit)
+
+
+class BrokenStore(InMemoryLineEventStore):
+    """指定的方法丟出例外或回傳固定值。"""
+
+    def __init__(self, record=None, mark_processing=None, finish=None):
+        super().__init__(clock=lambda: NOW)
+        self.behaviour = {
+            "record": record,
+            "mark_processing": mark_processing,
+            "finish": finish,
+        }
+
+    def _apply(self, name, original, *args):
+        value = self.behaviour[name]
+        if isinstance(value, BaseException):
+            raise value
+        if value is not None:
+            return value
+        return original(*args)
+
+    def record(self, *args):
+        return self._apply("record", super().record, *args)
+
+    def mark_processing(self, *args):
+        return self._apply("mark_processing", super().mark_processing, *args)
+
+    def finish(self, *args):
+        return self._apply("finish", super().finish, *args)
+
+
+def test_new_event_is_recorded_with_hashed_user_and_marked_done():
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    event = text_event("說明", event_id="01HASHED")
+    event["deliveryContext"] = {"isRedelivery": True}
+    post(make_client(reply=SpyReply(), store=store), payload(event))
+    row = store.events["01HASHED"]
+    assert row["status"] == "done"
+    assert row["event_type"] == "message"
+    assert row["is_redelivery"] is True
+    assert row["user_hash"] == user_hash(USER_ID, USER_HASH_KEY)
+    assert len(row["user_hash"]) == 64
+    assert USER_ID not in str(store.events)
+
+
+def test_redelivered_event_is_not_processed_again():
+    spy = SpyReply()
+    repository = RecordingRepository()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    client = make_client(reply=spy, repository=repository, store=store)
+    first = text_event("市政府", reply_token="rt-first", event_id="01DUP")
+    again = text_event("市政府", reply_token="rt-again", event_id="01DUP")
+    again["deliveryContext"] = {"isRedelivery": True}
+    assert post(client, payload(first)).status_code == 200
+    assert post(client, payload(again)).status_code == 200
+    assert [token for token, _ in spy.calls] == ["rt-first"]
+    assert repository.queries == 1
+    assert store.status_of("01DUP") == "done"
+    assert store.events["01DUP"]["is_redelivery"] is False  # 原資料不變
+
+
+def test_duplicate_event_id_in_one_request_replies_once(caplog):
+    spy = SpyReply()
+    body = payload(
+        text_event("說明", reply_token="rt-a", event_id="01SAME"),
+        text_event("說明", reply_token="rt-b", event_id="01SAME"),
+    )
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        response = post(make_client(reply=spy), body)
+    assert response.status_code == 200
+    assert spy.calls == [("rt-a", HELP_TEXT)]
+    assert "重送事件，略過（event=01SAME）" in caplog.text
+    assert "事件 2 筆，回覆 1 筆" in caplog.text
+
+
+def test_skipped_events_are_recorded_as_done():
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    unknown = base_event("brand_new_event_type_" + "x" * 20, event_id="01UNKNOWN")
+    post(make_client(reply=SpyReply(), store=store), payload(follow_event(), unknown))
+    assert store.status_of("01EVT3") == "done"
+    assert store.events["01EVT3"]["event_type"] == "follow"
+    assert store.status_of("01UNKNOWN") == "done"
+    # 超過欄位上限（32）的事件類型截斷後存入，不讓 CHECK 擋下整個事件
+    assert store.events["01UNKNOWN"]["event_type"] == (
+        "brand_new_event_type_" + "x" * 11
+    )
+
+
+def test_reply_failure_still_marks_done_and_redelivery_is_skipped():
+    spy = SpyReply(fail_on={"rt-a": ApiException(status=500)})
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    client = make_client(reply=spy, store=store)
+    body = payload(text_event("說明", reply_token="rt-a", event_id="01FAILREPLY"))
+    assert post(client, body).status_code == 200
+    assert store.status_of("01FAILREPLY") == "done"  # reply token 已用過，重試沒有意義
+    assert post(client, body).status_code == 200
+    assert len(spy.calls) == 1
+
+
+def test_unexpected_processing_error_marks_failed(monkeypatch, caplog):
+    def boom(event, handler):
+        raise RuntimeError("bug with secret detail")
+
+    monkeypatch.setattr(line_webhook, "compose_reply", boom)
+    spy = SpyReply()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        response = post(
+            make_client(reply=spy, store=store),
+            payload(text_event("說明", event_id="01BOOM")),
+        )
+    assert response.status_code == 200
+    assert spy.calls == []
+    assert store.status_of("01BOOM") == "failed"
+    assert "RuntimeError" in caplog.text and "secret detail" not in caplog.text
+
+
+@pytest.mark.parametrize("method", ["record", "mark_processing"])
+@pytest.mark.parametrize(
+    "exc,expected",
+    [
+        (RepositoryUnavailableError("db down"), UNAVAILABLE_TEXT),
+        (RuntimeError('relation "line_webhook_events" does not exist'), ERROR_TEXT),
+    ],
+)
+def test_store_errors_reply_fixed_text_without_querying(method, exc, expected, caplog):
+    spy = SpyReply()
+    repository = RecordingRepository()
+    store = BrokenStore(**{method: exc})
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        response = post(
+            make_client(reply=spy, repository=repository, store=store),
+            payload(text_event("市政府"), follow_event()),
+        )
+    assert response.status_code == 200
+    # 訊息事件回固定訊息；follow 沒有要回覆的內容；都不查詢
+    assert spy.calls == [("reply-token-1", expected)]
+    assert repository.queries == 0
+    assert f"事件紀錄寫入失敗（{type(exc).__name__}）" in caplog.text
+    assert "db down" not in caplog.text and "does not exist" not in caplog.text
+
+
+def test_state_conflict_on_processing_skips_without_reply(caplog):
+    spy = SpyReply()
+    store = BrokenStore(mark_processing=False)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        post(make_client(reply=spy, store=store), payload(text_event("說明")))
+    assert spy.calls == []
+    assert "event_state_conflict，event=01EVT1，目標 processing" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "finish,log_text",
+    [
+        (
+            RepositoryUnavailableError("db down"),
+            "事件狀態寫入失敗（RepositoryUnavailableError，event=01EVT1）",
+        ),
+        (False, "event_state_conflict，event=01EVT1，目標 done"),
+    ],
+)
+def test_finish_problems_do_not_affect_the_reply(finish, log_text, caplog):
+    spy = SpyReply()
+    store = BrokenStore(finish=finish)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        response = post(
+            make_client(reply=spy, store=store), payload(text_event("說明"))
+        )
+    assert response.status_code == 200
+    assert spy.calls == [("reply-token-1", HELP_TEXT)]
+    assert log_text in caplog.text
+    assert store.status_of("01EVT1") == "processing"  # 由清理工作 5 分鐘後改為 failed
+
+
+def test_overlong_event_id_is_skipped(caplog):
+    spy = SpyReply()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        post(
+            make_client(reply=spy, store=store),
+            payload(text_event("說明", event_id="E" * 65)),
+        )
+    assert spy.calls == []
+    assert store.events == {}
+    assert "沒有可用的 webhookEventId" in caplog.text
+
+
+def test_event_id_of_64_characters_is_accepted():
+    spy = SpyReply()
+    post(make_client(reply=spy), payload(text_event("說明", event_id="E" * 64)))
+    assert spy.calls == [("reply-token-1", HELP_TEXT)]
+
+
+def test_missing_user_hash_key_fails_closed():
+    spy = SpyReply()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    response = post(
+        make_client(reply=spy, store=store, key=None), payload(text_event("說明"))
+    )
+    assert response.status_code == 503
+    assert spy.calls == [] and store.events == {}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "   ", "zz" * 32, "0f" * 31, "0f" * 31 + "0"],
+    ids=["unset", "empty", "blank", "not-hex", "31-bytes", "odd-length"],
+)
+def test_invalid_user_hash_key_gives_none(value):
+    environ = {} if value is None else {"YOUBIKE_USER_HMAC_KEY": value}
+    assert read_user_hash_key(environ) is None
+
+
+def test_user_hash_key_is_read_and_stripped():
+    assert read_user_hash_key({"YOUBIKE_USER_HMAC_KEY": f" {USER_HASH_KEY_HEX}\n"}) == (
+        USER_HASH_KEY
+    )
+    assert read_user_hash_key({"YOUBIKE_USER_HMAC_KEY": "AB" * 40}) == bytes.fromhex(
+        "ab" * 40
+    )
+
+
+def test_user_hash_is_full_keyed_hmac_and_unrelated_to_log_id():
+    value = user_hash(USER_ID, USER_HASH_KEY)
+    assert value == user_hash(USER_ID, USER_HASH_KEY)
+    assert len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    assert value != user_hash(USER_ID, bytes.fromhex("1e" * 32))
+    assert value != hashlib.sha256(USER_ID.encode()).hexdigest()
+    # 日誌代碼用不同金鑰：16 碼不是資料庫 64 碼的前綴
+    assert not value.startswith(user_log_id(USER_ID, derive_user_log_key(SECRET)))
+    assert (
+        user_hash(None, USER_HASH_KEY) is None and user_hash("", USER_HASH_KEY) is None
+    )
+
+
+def test_logs_never_contain_user_hash(caplog):
+    with caplog.at_level(logging.DEBUG):
+        post(make_client(reply=SpyReply()), payload(text_event("說明")))
+    assert user_hash(USER_ID, USER_HASH_KEY) not in caplog.text
+
+
 # ================================================================ 日誌不含機密
 
 
@@ -814,12 +1082,29 @@ def test_production_app_with_line_keys_verifies_signature():
             "YOUBIKE_DATABASE_URL": "postgresql:///youbike",
             "LINE_CHANNEL_SECRET": SECRET,
             "LINE_CHANNEL_ACCESS_TOKEN": TOKEN,
+            "YOUBIKE_USER_HMAC_KEY": USER_HASH_KEY_HEX,
         }
     )
     client = TestClient(app)
     body = payload()  # Verify 請求：沒有事件，不會呼叫 Reply API
     assert post(client, body).status_code == 200
     assert post(client, body, "invalid").status_code == 400
+
+
+def test_production_app_without_user_hash_key_fails_closed_and_warns(caplog):
+    bad_key = "0f" * 31  # 31 bytes：太短
+    with caplog.at_level(logging.WARNING, logger="app_main"):
+        app = app_main.create_production_app(
+            {
+                "YOUBIKE_DATABASE_URL": "postgresql:///youbike",
+                "LINE_CHANNEL_SECRET": SECRET,
+                "LINE_CHANNEL_ACCESS_TOKEN": TOKEN,
+                "YOUBIKE_USER_HMAC_KEY": bad_key,
+            }
+        )
+    assert "YOUBIKE_USER_HMAC_KEY 未設定或格式錯誤" in caplog.text
+    assert bad_key not in caplog.text
+    assert post(TestClient(app), payload()).status_code == 503
 
 
 def test_webhook_is_not_in_openapi_schema():

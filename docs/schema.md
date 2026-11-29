@@ -504,6 +504,8 @@ Redis 方案與 PostgreSQL-only 方案共用；PostgreSQL 版限流表只在選�
 
 索引：`received_at`（清理）、`updated_at WHERE status IN ('received','processing')`（逾時處理）。
 
+契約 SQL（冪等插入、狀態轉移、額度扣除）實作於 `src/line_store.py`，webhook 與 `tests/test_schema_002.py` 共用同一份。
+
 **冪等**：`INSERT … ON CONFLICT (webhook_event_id) DO NOTHING RETURNING …`，沒有回傳列就是重送，直接略過。
 重送一律由主鍵擋下，不會因為狀態是 `failed` 而重新處理。
 

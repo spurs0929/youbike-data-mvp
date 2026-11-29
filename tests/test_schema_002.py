@@ -12,8 +12,9 @@
 一般測試包在 transaction 中並於結束時回滾；併發測試需要已提交的資料，改用獨立連線，
 每個測試使用不同的日期與使用者，結束時刪除自己寫入的列。
 
-本檔的狀態轉移與額度扣除 SQL（TO_PROCESSING、FINISH、EXPIRE_OPEN、consume_quota）是
-設計文件第二節的契約；12/1 實作 webhook 整合時移到 src/ 的模組，本檔改為匯入同一份 SQL。
+本檔的冪等插入、狀態轉移與額度扣除 SQL（INSERT_EVENT、TO_PROCESSING、FINISH、EXPIRE_OPEN、
+take_quota、consume_quota）是設計文件第二節的契約，從 src/line_store.py 匯入，與 webhook 用的是同一份。
+檔案最後一節另以 PooledLineEventStore（連線池＋預設唯讀交易）驗證 webhook 實際走的路徑。
 """
 
 import os
@@ -26,6 +27,18 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
+
+from line_store import (
+    EXPIRE_OPEN,
+    FINISH,
+    INSERT_EVENT,
+    TO_PROCESSING,
+    PooledLineEventStore,
+    QuotaExhausted,
+    consume_quota,
+    take_quota,
+)
+from repository import RepositoryUnavailableError
 
 try:
     import psycopg
@@ -196,83 +209,8 @@ class Worker(threading.Thread):
 
 
 # ---------------------------------------------------------------------------
-# 契約 SQL（設計文件第二節）
+# 輔助函式（契約 SQL 本身在 src/line_store.py）
 # ---------------------------------------------------------------------------
-
-INSERT_EVENT = """
-    INSERT INTO line_webhook_events (webhook_event_id, user_hash, event_type, is_redelivery)
-    VALUES (%s, %s, %s, %s)
-    ON CONFLICT (webhook_event_id) DO NOTHING
-    RETURNING webhook_event_id
-"""
-
-# received → processing
-TO_PROCESSING = """
-    UPDATE line_webhook_events SET status = 'processing', updated_at = now()
-     WHERE webhook_event_id = %s AND status = 'received'
-"""
-
-# processing → done／failed
-FINISH = """
-    UPDATE line_webhook_events SET status = %s, updated_at = now()
-     WHERE webhook_event_id = %s AND status = 'processing'
-"""
-
-# received／processing 超過 5 分鐘 → failed（不重試）
-EXPIRE_OPEN = """
-    UPDATE line_webhook_events SET status = 'failed', updated_at = now()
-     WHERE status IN ('received', 'processing')
-       AND updated_at < now() - interval '5 minutes'
-"""
-
-# 額度：固定先全站、再個人（插入與加鎖都依這個順序），任一邊已滿就整筆回滾
-_GLOBAL_ENSURE = "INSERT INTO line_global_daily_usage (usage_date) VALUES (%s) ON CONFLICT DO NOTHING"
-_GLOBAL_TAKE = """
-    UPDATE line_global_daily_usage SET llm_calls = llm_calls + 1
-     WHERE usage_date = %s AND llm_calls < %s
-    RETURNING llm_calls
-"""
-_USER_ENSURE = (
-    "INSERT INTO line_user_daily_usage (usage_date, user_hash) VALUES (%s, %s)"
-    " ON CONFLICT DO NOTHING"
-)
-_USER_TAKE = """
-    UPDATE line_user_daily_usage SET llm_calls = llm_calls + 1
-     WHERE usage_date = %s AND user_hash = %s AND llm_calls < %s
-    RETURNING llm_calls
-"""
-
-
-class QuotaExhausted(Exception):
-    def __init__(self, scope: str):
-        super().__init__(scope)
-        self.scope = scope  # "global" 或 "user"
-
-
-def take_quota(conn, day, user_hash, global_limit, user_limit):
-    """在呼叫端已開啟的交易中扣額度；額度已滿時丟 QuotaExhausted（由呼叫端回滾）。"""
-    conn.execute(_GLOBAL_ENSURE, (day,))
-    row = conn.execute(_GLOBAL_TAKE, (day, global_limit)).fetchone()
-    if row is None:
-        raise QuotaExhausted("global")
-    conn.execute(_USER_ENSURE, (day, user_hash))
-    user_row = conn.execute(_USER_TAKE, (day, user_hash, user_limit)).fetchone()
-    if user_row is None:
-        raise QuotaExhausted("user")
-    return row[0], user_row[0]
-
-
-def consume_quota(conn, day, user_hash, global_limit, user_limit):
-    """完整的一次扣除：成功提交並回傳 ("ok", 全站, 個人)；額度已滿則回滾並回傳 (scope, None, None)。"""
-    try:
-        global_calls, user_calls = take_quota(
-            conn, day, user_hash, global_limit, user_limit
-        )
-    except QuotaExhausted as exc:
-        conn.rollback()
-        return exc.scope, None, None
-    conn.commit()
-    return "ok", global_calls, user_calls
 
 
 def usage(conn, day, user_hash):
@@ -846,3 +784,127 @@ def test_concurrent_duplicate_event_insert_has_exactly_one_winner(connect, clean
         "SELECT count(*) FROM line_webhook_events WHERE webhook_event_id = %s",
         (event_id,),
     ).fetchone() == (1,)
+
+
+# ---------------------------------------------------------------------------
+# PooledLineEventStore：webhook 實際走的路徑（連線池＋預設唯讀交易）
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def readonly_pool(schema):
+    """模擬 youbike_api：連線預設唯讀交易（default_transaction_read_only = on）。
+
+    max_size=1：每次都借到同一條連線，才能確認交易結束後連線的 read_only 已還原。
+    """
+    from psycopg_pool import ConnectionPool
+
+    options = f"-c search_path={schema} -c default_transaction_read_only=on"
+    pool = ConnectionPool(
+        DB_URL,
+        min_size=1,
+        max_size=1,
+        timeout=5,
+        kwargs={"options": options},
+        open=False,
+    )
+    pool.open(wait=True, timeout=10)
+    try:
+        yield pool
+    finally:
+        pool.close()
+
+
+def _event_row(schema, event_id):
+    with psycopg.connect(DB_URL, autocommit=True) as c:
+        c.execute(f'SET search_path TO "{schema}"')
+        return c.execute(
+            "SELECT user_hash, event_type, is_redelivery, status"
+            " FROM line_webhook_events WHERE webhook_event_id = %s",
+            (event_id,),
+        ).fetchone()
+
+
+def _new_event_id(cleanup):
+    _, event_ids = cleanup
+    event_id = f"01POOL{uuid.uuid4().hex[:20].upper()}"
+    event_ids.append(event_id)
+    return event_id
+
+
+def test_readonly_pool_rejects_plain_writes(readonly_pool, cleanup):
+    """前提確認：沒有明確開讀寫交易時，寫入會被拒（read-only transaction）。"""
+    event_id = _new_event_id(cleanup)
+    with readonly_pool.connection() as c, pytest.raises(errors.ReadOnlySqlTransaction):
+        c.execute(INSERT_EVENT, (event_id, HASH_A, "message", False))
+
+
+def test_pooled_store_records_once_and_transitions(readonly_pool, schema, cleanup):
+    store = PooledLineEventStore(readonly_pool)
+    event_id = _new_event_id(cleanup)
+    assert store.record(event_id, HASH_A, "message", True) is True
+    assert _event_row(schema, event_id) == (HASH_A, "message", True, "received")
+    # 重送：回傳 False，原資料不變
+    assert store.record(event_id, HASH_B, "follow", False) is False
+    assert _event_row(schema, event_id) == (HASH_A, "message", True, "received")
+
+    assert store.mark_processing(event_id) is True
+    assert store.mark_processing(event_id) is False
+    assert store.finish(event_id, "done") is True
+    assert store.finish(event_id, "failed") is False  # 終止狀態不被覆蓋
+    assert _event_row(schema, event_id)[3] == "done"
+
+
+def test_pooled_store_restores_read_only_default(readonly_pool, cleanup):
+    """寫入後連線歸還連線池，下一個借用者看到的仍是預設的唯讀交易。"""
+    store = PooledLineEventStore(readonly_pool)
+    store.record(_new_event_id(cleanup), None, "follow", False)
+    with readonly_pool.connection() as c:
+        assert c.read_only is None
+        assert c.execute("SHOW transaction_read_only").fetchone() == ("on",)
+
+
+def test_pooled_store_expire_open(readonly_pool, schema, cleanup):
+    store = PooledLineEventStore(readonly_pool)
+    stale, fresh = _new_event_id(cleanup), _new_event_id(cleanup)
+    store.record(stale, HASH_A, "message", False)
+    store.record(fresh, HASH_A, "message", False)
+    with psycopg.connect(DB_URL, autocommit=True) as c:
+        c.execute(f'SET search_path TO "{schema}"')
+        c.execute(
+            "UPDATE line_webhook_events SET received_at = now() - interval '6 minutes',"
+            " updated_at = now() - interval '6 minutes' WHERE webhook_event_id = %s",
+            (stale,),
+        )
+    # 其他測試留下的逾時事件也可能被改到，所以只確認至少這一筆
+    assert store.expire_open() >= 1
+    assert _event_row(schema, stale)[3] == "failed"
+    assert _event_row(schema, fresh)[3] == "received"
+
+
+def test_pooled_store_rejects_non_terminal_finish_status(readonly_pool):
+    with pytest.raises(ValueError):
+        PooledLineEventStore(readonly_pool).finish("01ANY", "processing")
+
+
+def test_pooled_store_closed_pool_is_unavailable(readonly_pool):
+    readonly_pool.close()
+    with pytest.raises(RepositoryUnavailableError):
+        PooledLineEventStore(readonly_pool).record("01CLOSED", None, "follow", False)
+
+
+def test_pooled_store_missing_table_is_not_reported_as_unavailable(schema):
+    """002 尚未套用（或權限不足）不是「連不到資料庫」：照原樣丟出，webhook 回「查詢時發生錯誤」。"""
+    from psycopg_pool import ConnectionPool
+
+    with (
+        ConnectionPool(
+            DB_URL,
+            min_size=1,
+            max_size=1,
+            kwargs={"options": "-c search_path=pg_catalog"},
+            open=True,
+        ) as pool,
+        pytest.raises(errors.UndefinedTable),
+    ):
+        PooledLineEventStore(pool).record("01NOTABLE", None, "follow", False)

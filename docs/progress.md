@@ -4,10 +4,11 @@
 整體架構與後續規劃以「YouBike 2.0 專案設計定版 v1.3」為準，本文件只記錄已實作的部分。
 
 - 最後更新：2026-11-29
-- 測試數量：788 項（transform 28、collect 39、schema 61、schema_002 49、migration_files 8、check_health 13、snapshot 100、
-  snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 60、line_commands 48、deploy_api 47）。
-  未設定測試資料庫時 Linux 為 608 passed、180 skipped（schema、schema_002、snapshot_job_db、repository_db、api_db 共 180 項需要資料庫）；
-  Windows 本機另有 3 項 skip，預期為 605 passed、183 skipped。
+- 測試數量：835 項（transform 28、collect 39、schema 61、schema_002 56、migration_files 8、check_health 13、snapshot 100、
+  snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 86、line_commands 48、
+  line_store 14、deploy_api 47）。
+  未設定測試資料庫時 Linux 為 648 passed、187 skipped（schema、schema_002、snapshot_job_db、repository_db、api_db 共 187 項需要資料庫）；
+  Windows 本機另有 3 項 skip，預期為 645 passed、190 skipped。
 
 ---
 
@@ -38,7 +39,8 @@ repository.py  StationRepository：最新快照查詢（psycopg_pool 連線池�
       ▼
 api.py / app_main.py  FastAPI 三個查詢端點＋/health、/ready      （API-2a、API-2b）
       └─ line_webhook.py  POST /line/webhook（LINE 簽章驗證、事件分派）    （LINE-0）
-           └─ line_commands.py  說明、站號、站名搜尋、定位查詢（經 StationRepository）（LINE-1）
+           ├─ line_commands.py  說明、站號、站名搜尋、定位查詢（經 StationRepository）（LINE-1）
+           └─ line_store.py  事件冪等與狀態（line_webhook_events，與查詢共用連線池）  （LINE-2b）
 ```
 
 `collect.py` 只負責把原始資料保存下來，不碰資料庫。
@@ -620,7 +622,7 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 - **權限**（`deploy/api-db-role.sql`）：`youbike_api` 對三張新表只有 SELECT、INSERT、UPDATE；沒有 DELETE、TRUNCATE
   （清理由擁有者 `youbike` 執行）。`default_transaction_read_only = on` 保留，寫入時以 `BEGIN READ WRITE` 開啟。
   必須在 `002` 之後執行。`api-db-role-check.sql` 的第 3 項改為含 LINE 三張表的完整清單，另加第 8 項 `no_delete_truncate`，共 8 項。
-- **契約 SQL**（目前寫在 `tests/test_schema_002.py`，12/1 移到 `src/` 後改為匯入）：冪等插入、三種條件式狀態轉移
+- **契約 SQL**（LINE-2a 時寫在 `tests/test_schema_002.py`；LINE-2b 已移到 `src/line_store.py`，測試改為匯入）：冪等插入、三種條件式狀態轉移
   （終止狀態不會被覆蓋；`received`／`processing` 超過 5 分鐘改 `failed`）、額度原子扣除（固定先全站、再個人，任一邊已滿整筆回滾）。
 - **測試**：`tests/test_schema_002.py` 49 項（需要資料庫）：約束與預設值、`tokens_used` 預設 0／非負／超過 integer 範圍、
   migration 中途失敗不留下部分變更（psycopg 與 `psql -v ON_ERROR_STOP=1 -f` 兩種方式）、重複執行失敗、事件 ID 唯一與 `ON CONFLICT`、
@@ -639,6 +641,38 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
   總結漏第 8 項；契約 SQL 額度差一、全站不檢查上限、先個人後全站、FINISH 不檢查 processing、逾時也改 done、逾時邊界改 `<=`、
   拿掉 ON CONFLICT；併發測試的 holder 先提交（交易不重疊）。共 24 項，各至少 1 項測試失敗。
 
+### LINE-2b（第一步）：Webhook 事件冪等與狀態接進 webhook（2026-11-29，只改 repo，VM 未變更）
+
+- **範圍**：設計文件第十節第 3 步。不含限流（`RateLimiter`）、額度接進 LLM 路徑、`/ready/line`、歡迎訊息、清理 cron 與 VM 部署。
+- **`src/line_store.py`（新）**：契約 SQL 的唯一來源（冪等插入、三種狀態轉移、額度扣除），`tests/test_schema_002.py` 改為匯入。
+  - `PooledLineEventStore`：與站點查詢共用連線池；每個動作一個短交易，以 `conn.read_only = False` 送出 `BEGIN READ WRITE`
+    （`youbike_api` 預設唯讀交易），交易結束後還原為 `None`，連線歸還後其他查詢仍是唯讀交易。
+  - `InMemoryLineEventStore`：webhook 單元測試用，規則與 SQL 相同（另以 `tests/test_line_store.py` 驗證）。
+  - 連線池錯誤的轉換抽成 `repository.run_on_pool()`，`PooledStationRepository` 與事件紀錄共用（行為不變）。
+- **webhook 流程**（每個事件，在執行緒池執行）：
+  1. 沒有可用的 `webhookEventId`（超過 64 字；完全沒有時 SDK 解析就失敗，整個請求 400）→ 略過、寫 WARNING。
+  2. `record()`：主鍵已存在 → 重送，直接略過（不查詢、不回覆、只寫 INFO）。
+  3. `mark_processing()` → 查詢並回覆 → `finish(done)`。不需回覆、已回覆、**回覆失敗**都算 `done`（reply token 不能重用）；
+     只有查詢途中發生非預期例外才是 `failed`。
+  4. `record()`／`mark_processing()` 失敗：資料庫無法使用 → 訊息事件回「查詢服務暫時無法使用」；其他錯誤（例如 002 未套用、
+     權限不足）→ 回「查詢時發生錯誤」。**都不查詢**，只記例外類型。
+  5. `finish()` 失敗或影響 0 列：只寫日誌（`event_state_conflict`），不影響回覆；事件留在 `processing`，之後由清理工作改為 `failed`。
+  - follow、未知事件類型也寫入紀錄（直接 `done`），之後加歡迎訊息時同樣受冪等保護。事件類型超過 32 字時截斷後存入。
+- **`YOUBIKE_USER_HMAC_KEY`**：資料庫用的 userId HMAC 金鑰（十六進位、至少 32 bytes），`user_hash` 為完整 64 碼。
+  未設定、空白、不是十六進位或太短 → webhook 一律 503，啟動時寫 WARNING（不印金鑰）；REST API 不受影響。
+  與日誌用的 16 碼（channel secret 衍生）不同金鑰；日誌不記 `user_hash`。範例見 `deploy/env.example`。
+- **部署順序（LINE-2 部署時寫進 `deploy/README.md`）**：套用 `002` → 重新執行 `api-db-role.sql` → `api.env` 加金鑰 → 部署程式。
+  程式先部署時，事件紀錄寫入失敗（表不存在）→ 回「查詢時發生錯誤」，不會在沒有冪等的情況下照常查詢。
+- **測試**：`test_line_webhook.py` 60 → 86 項（重送略過、同一請求內重複 ID、狀態 done／failed、回覆失敗仍為 done 且重送不再回覆、
+  寫入失敗不查詢、狀態衝突、結束狀態寫入失敗不影響回覆、事件 ID 長度、金鑰缺少或格式錯誤時 503、`user_hash` 與日誌代碼無關、
+  日誌不含 `user_hash`）；`test_line_store.py` 14 項（不需要資料庫）；`test_schema_002.py` 49 → 56 項（以預設唯讀交易的連線池驗證
+  `PooledLineEventStore`：沒有 READ WRITE 時寫入被拒、冪等與狀態轉移、歸還後連線仍為唯讀、逾時、連線池關閉 → 無法使用、
+  表不存在不算「無法使用」）。
+- **突變測試**：拿掉 `read_only = False`、拿掉還原、拿掉 `ON CONFLICT`、FINISH 不檢查 processing、記憶體版不檢查原狀態、
+  記憶體版不擋重複、webhook 不檢查重送、預設狀態改 done、回覆失敗改為不是 done、寫入失敗一律回同一則訊息、不檢查 HMAC 金鑰、
+  金鑰下限改 16 bytes、`user_hash` 只取 16 碼、事件類型不截斷、不檢查事件 ID 長度、不呼叫 `mark_processing`、不接住 `finish` 的錯誤、
+  不讀 `isRedelivery`、app_main 不傳金鑰、`PoolClosed` 不轉換。共 20 項，各至少 1 項測試失敗。
+
 ---
 
 ## 下一步
@@ -647,8 +681,9 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 
 1. **API-3 收尾（VM）**：部署 `MemorySwapMax=0`、15 分鐘診斷＋與 4C 重疊的壓測、閒置測試，依結案門檻結案
    （API-3b 已於 2026-11-28 上線；驗收第 7 項與 `EXPLAIN ANALYZE` 已完成）。
-2. **LINE Bot**：`webhookEventId` 冪等與額度的程式整合、限流（Redis 優先、PostgreSQL-only 備援，部署前依設計文件第九節決定）、
-   清理排程、`/ready/line`；資料表與權限已在 LINE-2a 完成（簽章驗證在 LINE-0、固定指令與定位查詢在 LINE-1 完成）。
+2. **LINE Bot**：額度接進 LLM 路徑、限流（Redis 優先、PostgreSQL-only 備援，部署前依設計文件第九節決定）、
+   清理排程（含逾時事件改 failed）、`/ready/line`、歡迎訊息、VM 部署；資料表與權限在 LINE-2a、`webhookEventId` 冪等與事件狀態在
+   LINE-2b 完成（簽章驗證在 LINE-0、固定指令與定位查詢在 LINE-1 完成）。
    個資處理（2026-11-23 決定）：
    - LINE userId 只存 HMAC 64 碼（LINE-2a 已以 CHECK 限制）；保存期限事件 7 天、每日用量 30 天（2026-11-29 決定，清理排程待做）。
      資料表用的 HMAC 金鑰為獨立的 `YOUBIKE_USER_HMAC_KEY`，與日誌用的衍生金鑰分開（2026-11-29 決定）。

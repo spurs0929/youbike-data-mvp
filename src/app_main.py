@@ -10,6 +10,10 @@
 - LINE_CHANNEL_SECRET、LINE_CHANNEL_ACCESS_TOKEN（LINE-0）：兩個都有設定時 /line/webhook 才會處理請求
   （LINE-1 起以同一個 repository 回答站名、站號與位置查詢）；
   任一個未設定或空白時 webhook 一律回 503（fail closed），查詢 API 照常運作，啟動時寫一筆 WARNING。
+- YOUBIKE_USER_HMAC_KEY（LINE-2b）：資料庫用的 userId HMAC 金鑰（十六進位、至少 32 bytes）。
+  未設定、空白或格式錯誤時 webhook 一律回 503，查詢 API 照常運作，啟動時寫一筆 WARNING（不印出金鑰）。
+  Webhook 事件的冪等與狀態（line_store.PooledLineEventStore）與查詢共用同一個連線池；
+  需要先套用 migration 002 並重新執行 deploy/api-db-role.sql。
 
 連線池（psycopg_pool）：
 - min_size=1、max_size=4：一個 app instance 最多 4 條連線。VM 的 max_connections=20，
@@ -37,7 +41,14 @@ from psycopg_pool import ConnectionPool
 from starlette.concurrency import run_in_threadpool
 
 from api import create_app
-from line_webhook import LineConfig, create_line_router, read_line_config
+from line_store import PooledLineEventStore
+from line_webhook import (
+    USER_HASH_KEY_ENV,
+    LineConfig,
+    create_line_router,
+    read_line_config,
+    read_user_hash_key,
+)
 from repository import PooledStationRepository
 
 logger = logging.getLogger(__name__)
@@ -84,10 +95,11 @@ def create_app_with_pool(
     *,
     clock: Callable[[], datetime] | None = None,
     line_config: LineConfig | None = None,
+    user_hash_key: bytes | None = None,
 ) -> FastAPI:
     """以指定的連線池建立 app；lifespan 負責開啟與關閉連線池。
 
-    line_config 為 None 時 /line/webhook 一律 503（fail closed）。clock 只供測試注入。
+    line_config 或 user_hash_key 為 None 時 /line/webhook 一律 503（fail closed）。clock 只供測試注入。
     """
     repo_kwargs = {} if clock is None else {"clock": clock}
     repository = PooledStationRepository(pool, **repo_kwargs)
@@ -102,7 +114,14 @@ def create_app_with_pool(
             await run_in_threadpool(pool.close)
 
     app = create_app(repository, readiness_check=repository.ping, lifespan=lifespan)
-    app.include_router(create_line_router(line_config, repository=repository))
+    app.include_router(
+        create_line_router(
+            line_config,
+            repository=repository,
+            event_store=PooledLineEventStore(pool),
+            user_hash_key=user_hash_key,
+        )
+    )
     app.state.pool = pool
     return app
 
@@ -116,4 +135,12 @@ def create_production_app(environ: Mapping[str, str] | None = None) -> FastAPI:
             "LINE 金鑰未設定（LINE_CHANNEL_SECRET、LINE_CHANNEL_ACCESS_TOKEN），"
             "/line/webhook 將一律回 503"
         )
-    return create_app_with_pool(build_pool(database_url), line_config=line_config)
+    user_hash_key = read_user_hash_key(environ)
+    if user_hash_key is None:
+        logger.warning(
+            "%s 未設定或格式錯誤（需要十六進位、至少 32 bytes），/line/webhook 將一律回 503",
+            USER_HASH_KEY_ENV,
+        )
+    return create_app_with_pool(
+        build_pool(database_url), line_config=line_config, user_hash_key=user_hash_key
+    )
