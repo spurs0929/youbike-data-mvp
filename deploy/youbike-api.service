@@ -15,7 +15,11 @@
 #   避免突發流量把執行緒池（預設 40 條）與連線池（4 條）排隊排滿。uvicorn 的「連線數」包含 Caddy 保留的
 #   閒置 keep-alive 連線；API-3b 以 40 個並行請求實測，確認流量過後不會持續誤回 503，再調整數值。
 # - 記憶體：MemoryHigh 200M（超過時系統開始回收這個服務的記憶體）、MemoryMax 300M（超過即被結束並依
-#   Restart 重啟）。兩者為暫定值，API-3b 實測記憶體、swap、OOM 後調整。
+#   Restart 重啟）。API-3 收尾實測峰值約 104.5 MiB，維持不變。
+# - MemorySwapMax=0：這個服務的記憶體不能被換到 swap（只限制本服務；PostgreSQL、Caddy、擷取、4C 不受影響）。
+#   API-3 收尾實測：閒置一晚後 API 約 73 MiB 在 swap，第一個請求要 2.2～2.5 秒才回應
+#   （從 pd-standard 磁碟讀回）。API 常駐約 105 MiB，整機 available 最低 422 MB，放得下。
+#   代價：記憶體不足時這個服務無法靠 swap 緩衝，會較早碰到 MemoryHigh／MemoryMax。
 
 [Unit]
 Description=YouBike API (FastAPI / uvicorn)
@@ -48,9 +52,10 @@ Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
 
-# 資源限制（暫定，API-3b 實測後調整）
+# 資源限制（API-3 收尾實測後確定）
 MemoryHigh=200M
 MemoryMax=300M
+MemorySwapMax=0
 TasksMax=64
 
 # 權限收斂：服務不需要寫入任何檔案，也不需要任何特權

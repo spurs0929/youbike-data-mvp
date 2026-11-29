@@ -45,6 +45,8 @@
 | `youbike-api.service` | `/etc/systemd/system/youbike-api.service` | API-3：uvicorn（只綁 127.0.0.1:8000、單一 worker、`youbike_api` 身分、記憶體限制） |
 | `api-db-role.sql` | 不安裝，以 `postgres` 執行一次 | API-3：唯讀資料庫角色 `youbike_api`（三張表 SELECT、預設唯讀交易、查詢逾時、連線上限） |
 | `api-db-role-check.sql` | 不安裝，以 `postgres` 執行 | API-3：`youbike_api` 的有效權限檢查（唯讀；角色繼承、資料表與序列權限、PUBLIC 授權、建立權限） |
+| `diag-api-latency.sh` | 不安裝，以 root 執行（臨時） | API-3 收尾：唯讀的延遲診斷（API 探測＋vmstat、PSI、API cgroup 指標、擷取與 4C 執行時間） |
+| `load-test.sh` | 不安裝，從 repo 執行（臨時） | API-3 收尾：小量並行壓測（狀態碼、p50／p95／p99／max；可與 4C 重疊） |
 | `unattended-upgrades-caddy` | `/etc/apt/apt.conf.d/52unattended-upgrades-caddy` | D1-b：讓 Caddy 也納入自動更新 |
 
 ## VM 規格（2026-11-20 建立）
@@ -641,7 +643,7 @@ gcloud compute firewall-rules update default-allow-ssh --no-disabled
 | 資料庫角色 | `youbike_api`，**與系統使用者同名（底線）**，peer 驗證直接對應，不使用 `pg_ident.conf`。只有 `stations`、`station_snapshots`、`fetch_batches` 的 SELECT；預設唯讀交易、查詢逾時 5 秒、連線上限 6（連線池最多 4） |
 | 連線字串 | `postgresql:///youbike`（Unix socket、無密碼），寫在 unit 檔 |
 | uvicorn | `127.0.0.1:8000`、`--workers 1`、`--no-access-log`（查詢字串含使用者座標）、`--no-server-header`、`--limit-concurrency 32`（暫定，見驗收第 8 項） |
-| 記憶體 | `MemoryHigh=200M`、`MemoryMax=300M`（暫定，API-3b 依記憶體、swap、OOM 實測調整） |
+| 記憶體 | `MemoryHigh=200M`、`MemoryMax=300M`、`MemorySwapMax=0`（API-3 收尾實測後確定，見〈API-3 收尾〉） |
 | 權限收斂 | `ProtectSystem=strict`、`ProtectHome=yes`、`NoNewPrivileges`、無 capability、只允許 Unix／IPv4／IPv6 socket 等（見 unit 檔） |
 | LINE 金鑰 | `EnvironmentFile=-/etc/youbike/api.env`（`-`＝檔案不存在也照常啟動）。**API-3 不建立此檔**；沒有金鑰時 `/line/webhook` 一律 503（fail closed）。存放方式於 LINE Bot 開工前決定 |
 | 對外路由 | Caddy 白名單、精確比對、預設 404：`GET /health`、`GET /stations`、`GET /stations/nearby`、`GET /stations/{station_id}`（英數字、`_`、`-`，1～32 字）、`POST /line/webhook`（body ≤ 1 MB） |
@@ -890,6 +892,142 @@ yarl==1.25.1
 
 `pandas` 在 requirements 只寫 `>=2.2`，這次裝到 3.1.1（大版本 3）；API 不使用 pandas，擷取與轉換會用到。
 版本上限與 lock file 在 Demo 封板（12/6）一起處理。
+
+### API-3 收尾：記憶體、延遲與 swap（2026-11-28～11-29）
+
+#### 實測結果
+
+| 項目 | 結果 |
+|---|---|
+| 驗收第 7 項（與 4C 同時量 6 分鐘） | available 最低 422 MB（4C 執行時；平常約 490 MB）、swap 133 MB 未增加、OOM 0、API `MemoryPeak` ≈ 104.5 MiB → `MemoryHigh`／`MemoryMax` 維持 |
+| `EXPLAIN ANALYZE`（暖快取） | 站名搜尋「臺大」3.5 ms、附近 500 m 方框 0.93 ms、單站 0.14 ms；每站以 `station_snapshots_pkey` 倒序只讀最新 1 筆；Buffers 皆為 shared hit。**只代表暖快取時的查詢效能**，不排除冷快取或磁碟 I/O 等待 |
+| 閒置後第一個請求（直接打 127.0.0.1:8000） | `/health` 2.54 s、搜尋 2.20 s；之後 0.002～0.06 s。當時 API 約 22.7 MiB 在記憶體、**73.3 MiB 在 swap** |
+| 並行 100 次、10 並行 | 全部 200、沒有 503；但偶發整批停頓：一次經 HTTPS p95 16.2 s，一次直接打 API 最慢 6 個 ≈ 8.85 s（幾乎同時完成）；其他三輪（含 300 次）都沒有重現，最慢 0.08～0.96 s |
+
+判斷：
+
+- **閒置後記憶體換頁延遲**（不是程式冷啟動）：閒置時系統把 API 的記憶體換到 swap，下一個請求要從 pd-standard 讀回。
+  與 swap 高度相關，以 `MemorySwapMax=0` 處理。
+- **偶發 8～16 秒停頓：根因未確認。** 直接打 API 也發生，所以不是 DNS、TLS、Caddy；沒有 503，**目前沒有證據**顯示是連線池耗盡，
+  但連線池的 `timeout=5s` 只限制「取得連線」的等待，不限制整個請求，所以不能完全排除資料庫或連線池等待；
+  另一次壓測期間 `maj_flt` 沒有增加，也不能直接認定是 swap。以 `diag-api-latency.sh` 在停頓當下收集指標。
+- pd-standard 約 0.75 IOPS／GB（30 GB ≈ 22 IOPS）是估算的基準效能，不是實際讀取速度的硬上限。
+
+#### 修改：API 服務不使用 swap
+
+unit 檔加 `MemorySwapMax=0`：只限制這個服務，PostgreSQL、Caddy、擷取、4C 仍可使用 swap。
+**不關閉整台 VM 的 swap、不改全域 `vm.swappiness`、不調整 PostgreSQL 設定。**
+代價：記憶體不足時 API 無法靠 swap 緩衝；available 422 MB 是目前工作負載的觀測值，加入 LINE Bot、LLM 後要再量。
+
+【VM】S-1. 修改前記錄（唯讀）：
+
+```bash
+systemctl show youbike-api -p MemoryCurrent -p MemorySwapCurrent -p MemorySwapMax
+free -m
+cat /sys/fs/cgroup/system.slice/youbike-api.service/memory.events
+```
+
+`MemorySwapMax=infinity`（目前沒有限制）；`memory.events` 的 `high`、`max`、`oom`、`oom_kill` 記下來，之後比對有沒有增加。
+
+【VM】S-2. 更新程式、安裝 unit 檔並重啟：
+
+```bash
+sudo git -C /opt/youbike-api pull --ff-only
+sudo git -C /opt/youbike-api log --oneline -1
+sudo install -m 644 -o root -g root /opt/youbike-api/deploy/youbike-api.service /etc/systemd/system/youbike-api.service
+sudo systemd-analyze verify /etc/systemd/system/youbike-api.service
+sudo systemctl daemon-reload
+sudo systemctl restart youbike-api
+sleep 5
+systemctl is-active youbike-api
+systemctl show youbike-api -p MemorySwapMax -p MemoryCurrent -p MemorySwapCurrent
+curl -s http://127.0.0.1:8000/health; echo
+curl -s http://127.0.0.1:8000/ready; echo
+```
+
+預期：`verify` 沒有輸出；`active`；**`MemorySwapMax=0`、`MemorySwapCurrent=0`**（重啟後舊的 swap 用量歸零）；`{"status":"ok"}`、`{"status":"ready"}`。
+這次 `src/` 沒有變更，不需要 `pip install` 與 `compileall`。
+
+【本機 PowerShell】S-3. 對外行為不變：
+
+```powershell
+curl.exe -s -i https://youbike-data-mvp.duckdns.org/health
+curl.exe -s -i "https://youbike-data-mvp.duckdns.org/stations?q=%E8%87%BA%E5%A4%A7&limit=3"
+curl.exe -s -i "https://youbike-data-mvp.duckdns.org/stations/nearby?lat=25.0330&lng=121.5654&radius_m=500&limit=3"
+curl.exe -s -i https://youbike-data-mvp.duckdns.org/stations/500101001
+curl.exe -s -i -X POST https://youbike-data-mvp.duckdns.org/line/webhook -H "X-Line-Signature: x" -d "{}"
+```
+
+預期：前四個 200、沒有 `Via`、`Server`；webhook 503（金鑰未設定，fail closed）。
+
+**回滾**（恢復可使用 swap）：
+
+```bash
+sudo git -C /opt/youbike-api show 60dcdc2:deploy/youbike-api.service > /tmp/youbike-api.service.60dcdc2
+sudo install -m 644 -o root -g root /tmp/youbike-api.service.60dcdc2 /etc/systemd/system/youbike-api.service
+sudo systemctl daemon-reload
+sudo systemctl restart youbike-api
+systemctl show youbike-api -p MemorySwapMax
+```
+
+最後一行應為 `MemorySwapMax=infinity`。
+
+#### 診斷與重新驗收
+
+兩個臨時腳本（唯讀，不安裝、不常駐、不需要第三方套件），用法寫在檔案開頭：
+
+- `deploy/diag-api-latency.sh [秒數] [探測間隔]`：每 5 秒探測一次 API（狀態碼、TTFB、總時間、curl 結束代碼），
+  同時記錄 `vmstat`、CPU／I/O／記憶體 PSI、API cgroup 的 `memory.stat`（major page fault）、`memory.events`、`cpu.stat`、`io.stat`，
+  以及擷取、4C 的實際開始與結束時間。結果在 `/tmp/youbike-diag-<UTC 時間>/`（只有 root 能讀）。
+- `deploy/load-test.sh <local|https> [請求數] [並行數] [align-4c]`：100 次、10 並行，輸出各狀態碼次數與
+  min／p50／p95／p99／max；`align-4c` 會等到 4C 執行的那一分鐘才開始，讓壓測和 4C 重疊。
+
+【VM】D-1. 背景診斷 15 分鐘（涵蓋 3 次 4C；SSH 斷線也會繼續）：
+
+```bash
+sudo nohup bash /opt/youbike-api/deploy/diag-api-latency.sh 900 5 > /tmp/diag-run.log 2>&1 &
+```
+
+【VM】D-2. 診斷進行中，跑兩輪與 4C 重疊的壓測（每輪約等 0～5 分鐘才開始）：
+
+```bash
+bash /opt/youbike-api/deploy/load-test.sh local 100 10 align-4c
+bash /opt/youbike-api/deploy/load-test.sh https 100 10 align-4c
+```
+
+【VM】D-3. 15 分鐘後看結果：
+
+```bash
+sudo cat /tmp/diag-run.log
+```
+
+再加上 `free -m`、`systemctl show youbike-api -p MemorySwapCurrent`、`memory.events` 與 S-1 比對、`sudo tail -5 /home/youbike/logs/snapshot.log`（4C 無新增失敗）。
+
+【VM】D-4. 閒置測試（另外安排，例如隔天早上；**這段期間不要對 API 送任何請求**，包括 LINE 與壓測）：
+
+```bash
+curl -s -o /dev/null -w '%{http_code} %{time_total}\n' http://127.0.0.1:8000/health
+curl -s -o /dev/null -w '%{http_code} %{time_total}\n' "http://127.0.0.1:8000/stations?q=%E8%87%BA%E5%A4%A7&limit=10"
+systemctl show youbike-api -p MemoryCurrent -p MemorySwapCurrent
+```
+
+#### 結案門檻（MVP 暫定，不是正式 SLA）
+
+| 項目 | 門檻 |
+|---|---|
+| localhost 暖機 p95 | ≤ 200 ms |
+| HTTPS p95 | ≤ 1.5 s |
+| 閒置後第一個請求（localhost） | ≤ 1 s |
+| 10 並行壓測 | 全部 HTTP 200 |
+| API swap（`MemorySwapCurrent`） | 0 |
+| API OOM（`memory.events` 的 `oom_kill`） | 0 |
+| VM available | ≥ 200 MB |
+| 4C | 無新增失敗 |
+| 偶發長時間停頓 | 若重現，保留診斷資料；未重現則列為已知待觀察問題，不宣稱根因已解決 |
+
+若再次重現，先依診斷資料判斷是 CPU、I/O、swap、資料庫或其他因素，再提出下一個最小修改。
+**同一個 patch 不同時調整 Nice、IOWeight、swappiness 或 worker 數量。**
+不做：升級 VM 或磁碟、增加 uvicorn worker、擴大連線池、加 Redis、加索引、以定時請求永久暖機、導入完整監控平台。
 
 ### 更新程式（API）
 

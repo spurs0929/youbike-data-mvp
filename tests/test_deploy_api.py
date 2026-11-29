@@ -5,6 +5,7 @@
 """
 
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,8 @@ def test_unit_limits_concurrency(unit):
 def test_unit_memory_limits(unit):
     assert unit["MemoryHigh"] == ["200M"]
     assert unit["MemoryMax"] == ["300M"]
+    # 閒置時 API 的記憶體不能被換到 swap（API-3 收尾：閒置後第一個請求 2.2～2.5 秒）
+    assert unit["MemorySwapMax"] == ["0"]
 
 
 def test_unit_line_keys_file_is_optional_and_not_in_repo(unit):
@@ -277,3 +280,47 @@ def test_role_check_sql_covers_effective_privileges():
         "ARRAY['fetch_batches:SELECT', 'station_snapshots:SELECT', 'stations:SELECT']",
     ):
         assert needle in text
+
+
+# ================================================================ 延遲診斷腳本（API-3 收尾）
+
+
+@pytest.mark.parametrize("name", ["diag-api-latency.sh", "load-test.sh"])
+def test_diag_scripts_are_valid_bash(name):
+    import shutil
+    import subprocess
+
+    # Windows 的 bash 可能是 WSL 啟動器，路徑格式不同；只在 Linux／macOS 檢查（VM 為 Linux）
+    if sys.platform == "win32" or shutil.which("bash") is None:
+        pytest.skip("只在有 bash 的 Linux／macOS 檢查語法")
+    subprocess.run(["bash", "-n", str(DEPLOY / name)], check=True)
+
+
+@pytest.mark.parametrize("name", ["diag-api-latency.sh", "load-test.sh"])
+def test_diag_scripts_only_query_fixed_read_only_endpoints(name):
+    text = _without_comments(_read(name), "#")
+    urls = set(re.findall(r"https?://[^\s\"'$]+", text))
+    assert urls <= {
+        "http://127.0.0.1:8000/stations/nearby?lat=25.0330&lng=121.5654&radius_m=500&limit=10",
+        "http://127.0.0.1:8000",
+        "https://youbike-data-mvp.duckdns.org",
+    }, urls
+    # 只讀取：不改系統設定、不重啟服務、不寫入 /tmp 以外的位置
+    for forbidden in (
+        "systemctl",
+        "sysctl",
+        "swapoff",
+        "tee /",
+        "> /etc",
+        "> /proc",
+        "> /sys",
+        "rm -rf",
+        "-X POST",
+    ):
+        assert forbidden not in text, forbidden
+
+
+def test_diag_script_does_not_record_environment():
+    text = _without_comments(_read("diag-api-latency.sh"), "#")
+    for forbidden in ("env ", "printenv", "/environ", "set -x"):
+        assert forbidden not in text, forbidden

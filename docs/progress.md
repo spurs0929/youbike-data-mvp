@@ -487,8 +487,23 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 - **測試**（+4）：line_webhook 52 → 54（單一超大 chunk 不會被複製進 body、剛好等於上限可接受）；
   deploy_api 37 → 39（站台層刪除 `Via`、權限檢查不通過時非零結束）；權限檢查 SQL 的「只含查詢」測試改為允許唯一一個只有
   `RAISE EXCEPTION` 的 DO 區塊。突變測試：改回先併入再檢查、拿掉 `header -Via`、拿掉 `ON_ERROR_STOP`、總結少一項，各至少 1 項失敗。
-- **VM 收尾**（patch 推送後）：更新 Caddyfile、升級擷取用 venv 的 pip、驗收第 7 項（記憶體，與 4C 同時量）、
-  少量真實站點查詢的延遲／503 比例／記憶體峰值、`EXPLAIN ANALYZE`。結果另記。
+- **VM 收尾**（`60dcdc2` 部署，2026-11-28～11-29）：Caddyfile 更新後外部確認沒有 `Via`；權限檢查 7 項 `t`、結束代碼 0；
+  擷取用 venv 的 pip 24.0 → 26.3；驗收第 7 項通過（available 最低 422 MB、swap 未增加、OOM 0、API 峰值約 104.5 MiB）；
+  `EXPLAIN ANALYZE` 0.14～3.5 ms（暖快取），不需新增索引。詳見 `deploy/README.md`〈API-3 收尾〉。
+
+### API-3 收尾：swap 與延遲診斷（2026-11-29）
+
+- **閒置後記憶體換頁延遲**：閒置一晚後 API 約 73 MiB 在 swap，第一個請求 2.2～2.5 秒（之後 2～60 ms）。
+  unit 檔加 `MemorySwapMax=0`（只限制 API 服務；不關閉整台 swap、不改全域 swappiness、不改 PostgreSQL）。
+- **偶發整批停頓 8～16 秒：根因未確認。** 直接打 API 也發生（排除 DNS、TLS、Caddy）；沒有 503，目前沒有證據顯示連線池耗盡，
+  但連線池 `timeout=5s` 只限制取得連線，不能完全排除；另一輪壓測 `maj_flt` 未增加，也不能直接認定是 swap。
+- **診斷工具**（臨時、唯讀、無第三方依賴）：`deploy/diag-api-latency.sh`（API 探測＋vmstat、PSI、API cgroup
+  `memory.stat`／`memory.events`／`cpu.stat`／`io.stat`、擷取與 4C 實際執行時間）、`deploy/load-test.sh`
+  （p50／p95／p99／max，可對齊 4C 執行時間）。
+- **結案門檻**（MVP 暫定）：localhost 暖機 p95 ≤ 200 ms、HTTPS p95 ≤ 1.5 s、閒置後第一個請求 ≤ 1 s、全部 200、
+  API swap 0、OOM 0、available ≥ 200 MB、4C 無新增失敗；停頓未重現則列為已知待觀察問題。
+- **測試**（+5）：deploy_api 39 → 44（`MemorySwapMax=0`、兩個腳本的 bash 語法〈Windows 跳過〉、只查詢固定的唯讀端點且不改系統設定、
+  診斷腳本不記錄環境變數）。
 
 ---
 
@@ -562,7 +577,8 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 
 12/11 必要功能：資料擷取、資料庫、API、LINE Bot、LLM Function Calling。
 
-1. **API-3 收尾（VM）**：驗收第 7 項（記憶體）、真實查詢的延遲與 `EXPLAIN ANALYZE`（API-3b 已於 2026-11-28 上線）。
+1. **API-3 收尾（VM）**：部署 `MemorySwapMax=0`、15 分鐘診斷＋與 4C 重疊的壓測、閒置測試，依結案門檻結案
+   （API-3b 已於 2026-11-28 上線；驗收第 7 項與 `EXPLAIN ANALYZE` 已完成）。
 2. **LINE Bot**：`webhookEventId` 冪等、定位查詢、固定指令；限流與額度（簽章驗證與文字回覆已在 LINE-0 完成）。
    個資處理（2026-11-23 決定）：
    - **migration `002` 建表時，LINE userId 一律存 HMAC 值、不存原始值**，並設定保存期限（期限與清理方式建表時決定）。
