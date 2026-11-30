@@ -4,11 +4,11 @@
 整體架構與後續規劃以「YouBike 2.0 專案設計定版 v1.3」為準，本文件只記錄已實作的部分。
 
 - 最後更新：2026-11-29
-- 測試數量：858 項（transform 28、collect 39、schema 61、schema_002 65、migration_files 8、check_health 13、snapshot 100、
-  snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 86、line_commands 48、
-  line_store 26、deploy_api 49）。
-  未設定測試資料庫時 Linux 為 662 passed、196 skipped（schema、schema_002、snapshot_job_db、repository_db、api_db 共 196 項需要資料庫）；
-  Windows 本機另有 3 項 skip，預期為 659 passed、199 skipped。
+- 測試數量：901 項（transform 28、collect 39、schema 61、schema_002 65、migration_files 8、check_health 13、snapshot 100、
+  snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 97、line_commands 48、
+  line_store 26、rate_limiter 32、deploy_api 49）。
+  未設定測試資料庫時 Linux 為 705 passed、196 skipped（schema、schema_002、snapshot_job_db、repository_db、api_db 共 196 項需要資料庫）；
+  Windows 本機另有 3 項 skip，預期為 702 passed、199 skipped。
 
 ---
 
@@ -40,7 +40,8 @@ repository.py  StationRepository：最新快照查詢（psycopg_pool 連線池�
 api.py / app_main.py  FastAPI 三個查詢端點＋/health、/ready      （API-2a、API-2b）
       └─ line_webhook.py  POST /line/webhook（LINE 簽章驗證、事件分派）    （LINE-0）
            ├─ line_commands.py  說明、站號、站名搜尋、定位查詢（經 StationRepository）（LINE-1）
-           └─ line_store.py  事件冪等與狀態（line_webhook_events，與查詢共用連線池）  （LINE-2b）
+           ├─ line_store.py  事件冪等與狀態（line_webhook_events，與查詢共用連線池）  （LINE-2b）
+           └─ rate_limiter.py  每位使用者限流（本機 Redis，Unix socket）  （LINE-2c）
 ```
 
 `collect.py` 只負責把原始資料保存下來，不碰資料庫。
@@ -699,6 +700,27 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 - **排入之後的審查項目**：第 2 項（DB 寫入失敗時的固定回覆不受冪等保護：接受，事件紀錄寫入失敗的日誌加節流）、
   第 3 項（每個事件一行 `outcome=`，修正查詢錯誤被記成「回覆失敗」的標籤）→ 12/1 與限流一起；
   第 4 項（OpenAI client 明確設定 `timeout`、`max_retries`，整個事件的處理時間預算遠小於 reply token 的 1 分鐘）→ LLM 開工時定為常數。
+
+### LINE-2c：每位使用者限流（Redis）（2026-11-30，只改 repo，VM 未變更）
+
+- **決定（11/29～11/30）**：限流採 Redis（不再以工時判斷，保留設計 4.5 的資源門檻）；上限每人每 60 秒 10 則（暫定）；
+  `YOUBIKE_REDIS_URL` 未設定或格式錯誤時 webhook 回 503、REST API 照常（設計 4.3 原為「啟動直接停止」，列入 v1.5）。
+- **`src/rate_limiter.py`（新）**：`RateLimiter` 介面、`RedisRateLimiter`（`MULTI`／`EXEC` 送 `INCR`＋`EXPIRE key 120 NX`，
+  key `yb:rl:{user_hash}:{時間窗}`，只接受 64 碼 HMAC）、`InMemoryRateLimiter`（測試用）、`build_redis_client()`。
+  - redis-py 預設會自動重試（**11/30 實測 redis 8.2.0 預設 10 次**，不是設計文件記的 3 次），明確設 `Retry(NoBackoff(), 0)`，
+    測試確認連線錯誤時只嘗試 1 次；逾時 0.2 秒；啟動時不連線。
+  - 任何 Redis 錯誤（含 `noeviction` 的 OOM 回應、逾時、`EXEC` 結果不確定）都不重試，回報無法使用。
+- **webhook**：冪等之後、查詢之前限流，只計訊息事件（LINE 重送不計）。允許 → 查詢；剛好超過 → 回「訊息太頻繁了，請稍等一分鐘再試。」、
+  done；已超過 → 不回覆、done；沒有 userId 的訊息事件 → 不回覆、done；後端無法使用 → 回「系統暫時無法處理，請稍後再試。」、failed、
+  不查詢。後端無法使用的日誌每 60 秒最多一筆，附期間略過的次數（設計第五節）。
+- **依賴**：`requirements.txt` 加 `redis>=6,<9`；開發依賴加 `fakeredis>=2.30`（11/30 查證：redis 8.2.0、fakeredis 2.41.0，
+  fakeredis 支援 `EXPIRE … NX`）。
+- **測試**：`test_rate_limiter.py` 32 項（時間窗邊界、判斷邊界、兩種實作共用規則、`EXPIRE NX` 不重設 TTL、單一交易、
+  各種 Redis 錯誤只執行一次、用戶端不重試且只連線一次、URL 格式）；`test_line_webhook.py` 86 → 97 項。
+- **突變測試**：拿掉 `NX`、交易改非交易、拿掉 `Retry(NoBackoff(), 0)`、判斷邊界差一（兩處）、時間窗算錯、不接 `RedisError`、
+  記憶體版不模擬故障、拿掉逾時、fail-closed 改 fail-open、已超過也回「太頻繁」、非訊息事件也計數、沒有限流器仍允許、
+  日誌不節流、沒有 userId 不擋、app_main 不傳限流器、URL 格式錯誤沒接住。共 17 項全部被抓到。
+- **尚未做**：VM 安裝 Redis（設計 4.4、資源門檻 4.5）、GitHub Actions 真 Redis 整合測試、`/ready/line`。
 
 ---
 

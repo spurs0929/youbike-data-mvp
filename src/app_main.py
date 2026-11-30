@@ -14,6 +14,9 @@
   未設定、空白或格式錯誤時 webhook 一律回 503，查詢 API 照常運作，啟動時寫一筆 WARNING（不印出金鑰）。
   Webhook 事件的冪等與狀態（line_store.PooledLineEventStore）與查詢共用同一個連線池；
   需要先套用 migration 002 並重新執行 deploy/api-db-role.sql。
+- YOUBIKE_REDIS_URL（LINE-2c）：LINE Bot 每位使用者限流用的 Redis（例如 unix:///run/redis/redis-server.sock?db=0）。
+  未設定時 webhook 一律回 503，查詢 API 照常運作，啟動時寫一筆 WARNING（不印出連線字串）。
+  啟動時不連線：Redis 不在時 API 照常啟動，LINE 的訊息事件 fail-closed（回固定訊息）。
 
 連線池（psycopg_pool）：
 - min_size=1、max_size=4：一個 app instance 最多 4 條連線。VM 的 max_connections=20，
@@ -48,6 +51,13 @@ from line_webhook import (
     create_line_router,
     read_line_config,
     read_user_hash_key,
+)
+from rate_limiter import (
+    REDIS_URL_ENV,
+    RateLimiter,
+    RedisRateLimiter,
+    build_redis_client,
+    read_redis_url,
 )
 from repository import PooledStationRepository
 
@@ -96,10 +106,11 @@ def create_app_with_pool(
     clock: Callable[[], datetime] | None = None,
     line_config: LineConfig | None = None,
     user_hash_key: bytes | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
     """以指定的連線池建立 app；lifespan 負責開啟與關閉連線池。
 
-    line_config 或 user_hash_key 為 None 時 /line/webhook 一律 503（fail closed）。clock 只供測試注入。
+    line_config、user_hash_key 或 rate_limiter 為 None 時 /line/webhook 一律 503（fail closed）。clock 只供測試注入。
     """
     repo_kwargs = {} if clock is None else {"clock": clock}
     repository = PooledStationRepository(pool, **repo_kwargs)
@@ -120,6 +131,7 @@ def create_app_with_pool(
             repository=repository,
             event_store=PooledLineEventStore(pool),
             user_hash_key=user_hash_key,
+            rate_limiter=rate_limiter,
         )
     )
     app.state.pool = pool
@@ -141,6 +153,19 @@ def create_production_app(environ: Mapping[str, str] | None = None) -> FastAPI:
             "%s 未設定或格式錯誤（需要十六進位、至少 32 bytes），/line/webhook 將一律回 503",
             USER_HASH_KEY_ENV,
         )
+    redis_url = read_redis_url(environ)
+    rate_limiter = None
+    if redis_url is None:
+        logger.warning("%s 未設定，/line/webhook 將一律回 503", REDIS_URL_ENV)
+    else:
+        try:
+            rate_limiter = RedisRateLimiter(build_redis_client(redis_url))
+        except ValueError:
+            # 格式錯誤（例如不支援的 scheme）：不讓整個 API 起不來，只關閉 LINE webhook；不印出連線字串
+            logger.warning("%s 格式錯誤，/line/webhook 將一律回 503", REDIS_URL_ENV)
     return create_app_with_pool(
-        build_pool(database_url), line_config=line_config, user_hash_key=user_hash_key
+        build_pool(database_url),
+        line_config=line_config,
+        user_hash_key=user_hash_key,
+        rate_limiter=rate_limiter,
     )

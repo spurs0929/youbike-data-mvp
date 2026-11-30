@@ -6,7 +6,8 @@ Webhook 事件冪等與狀態（LINE-2b）。
   linebot.v3.webhook.WebhookParser，回覆用 linebot.v3.messaging.MessagingApi。
 - 本模組負責路由、安全邊界與錯誤處理；訊息內容轉成查詢與回覆文字在 line_commands.py。
 - 事件冪等與狀態存 PostgreSQL（line_store.py、migration 002）。
-- 限流、額度、follow 歡迎訊息與 LLM 在後續階段加入。
+- 每位使用者限流（rate_limiter.py，LINE-2c）：只計訊息事件；冪等之後、查詢之前檢查，LINE 重送不會重複計數。
+- 額度、follow 歡迎訊息與 LLM 在後續階段加入。
 
 每個事件的處理順序（LINE-2b）：
 1. 沒有 webhookEventId（或超過 64 字）→ 無法做冪等，略過、寫 WARNING，不查詢也不回覆。
@@ -14,6 +15,9 @@ Webhook 事件冪等與狀態（LINE-2b）。
    寫入失敗：資料庫無法使用 → 訊息事件回「查詢服務暫時無法使用」；其他錯誤（例如 002 未套用、權限不足）
    → 回「查詢時發生錯誤」。兩者都不查詢，只記例外類型。
 3. received → processing（條件式更新；0 列只寫日誌，不處理）。
+3a. 限流（只對訊息事件）：允許 → 繼續；剛好超過 → 回「太頻繁」、done；已超過 → 不回覆、done；
+    沒有 userId 的訊息事件 → 不回覆、done；限流後端無法使用 → 回「系統暫時無法處理」、failed（fail-closed，不查詢）。
+    後端無法使用的日誌每 60 秒最多一筆（附期間略過的次數），避免故障時日誌暴增。
 4. 查詢並回覆（與 LINE-1 相同）。
 5. processing → done：不需回覆、已回覆、回覆失敗都算 done（reply token 不能重用，重試沒有意義）。
    只有查詢途中發生非預期例外才是 failed。結束狀態寫入失敗只寫日誌，事件留在 processing，
@@ -36,7 +40,7 @@ Webhook 事件冪等與狀態（LINE-2b）。
   不處理任何事件。
 - 413：body 超過 MAX_BODY_BYTES。Content-Length 超過時不讀 body；沒有 Content-Length（chunked）時
   以 request.stream() 邊讀邊累計，一超過就停止讀取，不會先把整個 body 讀進記憶體。
-- 503：LINE 金鑰或 YOUBIKE_USER_HMAC_KEY 未設定（fail closed）。不讀 body、不驗證簽章、不處理事件；
+- 503：LINE 金鑰、YOUBIKE_USER_HMAC_KEY 或限流後端（YOUBIKE_REDIS_URL）未設定（fail closed）。不讀 body、不驗證簽章、不處理事件；
   不會用空字串當 secret 去驗證簽章，也不會改用其他金鑰計算 user_hash。
 
 金鑰（環境變數，兩個都要有）：
@@ -68,6 +72,8 @@ import hashlib
 import hmac
 import logging
 import os
+import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -103,6 +109,7 @@ from line_store import (
     STATUS_FAILED,
     LineEventStore,
 )
+from rate_limiter import RateLimitDecision, RateLimiter, RateLimiterUnavailableError
 from repository import RepositoryUnavailableError, StationRepository
 
 logger = logging.getLogger(__name__)
@@ -278,6 +285,35 @@ def _error(status_code: int, detail: str) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"detail": detail})
 
 
+RATE_LIMITED_TEXT = "訊息太頻繁了，請稍等一分鐘再試。"
+BUSY_TEXT = "系統暫時無法處理，請稍後再試。"
+UNAVAILABLE_LOG_INTERVAL_SECONDS = 60.0
+
+
+class ThrottledLog:
+    """同一類警告每 interval 秒最多寫一筆，並附上期間略過的次數。執行緒安全。"""
+
+    def __init__(
+        self, interval: float, monotonic: Callable[[], float] = time.monotonic
+    ):
+        self._interval = interval
+        self._monotonic = monotonic
+        self._last: float | None = None
+        self._suppressed = 0
+        self._lock = threading.Lock()
+
+    def check(self) -> tuple[bool, int]:
+        """回傳（這次要不要寫日誌, 上一筆之後略過了幾次）。"""
+        with self._lock:
+            now = self._monotonic()
+            if self._last is None or now - self._last >= self._interval:
+                suppressed, self._suppressed = self._suppressed, 0
+                self._last = now
+                return True, suppressed
+            self._suppressed += 1
+            return False, 0
+
+
 def failure_reply(event, exc: BaseException) -> str | None:
     """冪等寫入失敗時的回覆：只回訊息事件（有 reply token），不查詢。"""
     if not isinstance(event, MessageEvent) or not event.reply_token:
@@ -293,15 +329,19 @@ def create_line_router(
     repository: StationRepository,
     event_store: LineEventStore,
     user_hash_key: bytes | None,
+    rate_limiter: RateLimiter | None,
     reply_func: ReplyFunc | None = None,
     clock: Clock | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> APIRouter:
     """建立 webhook 路由。
 
-    - config 或 user_hash_key 為 None：路由仍存在，但一律回 503，不做任何處理（fail closed）。
+    - config、user_hash_key 或 rate_limiter 為 None：路由仍存在，但一律回 503，不做任何處理（fail closed）。
+    - rate_limiter：每位使用者限流（正式環境為 RedisRateLimiter）。
     - repository：站點查詢（與查詢 API 共用同一個實作）。
     - event_store：事件冪等與狀態（正式環境為 PooledLineEventStore，與查詢共用連線池）。
-    - reply_func、clock：只供測試注入；正式環境用 make_sdk_reply() 與目前時間。
+    - reply_func、clock、monotonic：只供測試注入；正式環境用 make_sdk_reply() 與目前時間。
+      限流的時間窗以 clock()（帶時區）換算的 Unix 秒數計算。
     """
     router = APIRouter()
     handler = LineCommandHandler(repository, clock=clock)
@@ -311,7 +351,39 @@ def create_line_router(
     )
     if config is not None and reply_func is None:
         reply_func = make_sdk_reply(config.channel_access_token)
-    configured = config is not None and user_hash_key is not None
+    configured = (
+        config is not None and user_hash_key is not None and rate_limiter is not None
+    )
+    unavailable_log = ThrottledLog(UNAVAILABLE_LOG_INTERVAL_SECONDS, monotonic)
+
+    def _now() -> float:
+        return clock().timestamp() if clock is not None else time.time()
+
+    def _rate_limit(event, hashed: str | None) -> tuple[bool, str, str | None]:
+        """回傳（是否繼續查詢, 不繼續時的事件狀態, 不繼續時要回覆的文字）。只限制訊息事件。"""
+        if not isinstance(event, MessageEvent):
+            return True, STATUS_DONE, None
+        if hashed is None:
+            logger.warning("LINE webhook：訊息事件沒有 userId，無法限流，略過")
+            return False, STATUS_DONE, None
+        try:
+            decision = rate_limiter.hit(hashed, _now())
+        except RateLimiterUnavailableError as exc:
+            should_log, suppressed = unavailable_log.check()
+            if should_log:
+                logger.warning(
+                    "LINE webhook：限流後端無法使用（rate_limiter_unavailable，%s），"
+                    "回固定訊息；上一筆之後略過 %d 次",
+                    exc,
+                    suppressed,
+                )
+            return False, STATUS_FAILED, BUSY_TEXT
+        if decision is RateLimitDecision.ALLOWED:
+            return True, STATUS_DONE, None
+        if decision is RateLimitDecision.EXCEEDED_FIRST:
+            logger.info("LINE webhook：使用者超過頻率上限（rate_limited）")
+            return False, STATUS_DONE, RATE_LIMITED_TEXT
+        return False, STATUS_DONE, None
 
     def _finish(event_id: str, status: str) -> None:
         """寫入結束狀態；失敗或 0 列只寫日誌，不影響回覆結果。"""
@@ -337,10 +409,11 @@ def create_line_router(
             return False
 
         source = getattr(event, "source", None)
+        hashed = user_hash(getattr(source, "user_id", None), user_hash_key)
         try:
             is_new = event_store.record(
                 event_id,
-                user_hash(getattr(source, "user_id", None), user_hash_key),
+                hashed,
                 event_type_of(event),
                 is_redelivery(event),
             )
@@ -367,6 +440,13 @@ def create_line_router(
 
         status = STATUS_FAILED
         try:
+            proceed, limited_status, limited_text = _rate_limit(event, hashed)
+            if not proceed:
+                status = limited_status
+                if limited_text is None or not event.reply_token:
+                    return False
+                reply_func(event.reply_token, limited_text)
+                return True
             text = compose_reply(event, handler)
             # 走到這裡查詢已經結束；之後不論回覆成功或失敗都算 done
             status = STATUS_DONE

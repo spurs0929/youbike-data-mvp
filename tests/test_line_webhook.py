@@ -52,6 +52,7 @@ from line_webhook import (
     user_log_id,
     utf16_length,
 )
+from rate_limiter import InMemoryRateLimiter
 from repository import (
     InMemoryStationRepository,
     RepositoryUnavailableError,
@@ -66,6 +67,7 @@ NOW = datetime(2026, 11, 23, 7, 0, tzinfo=timezone.utc)  # 臺灣時間 15:00
 SLOT = NOW - timedelta(minutes=5)
 USER_HASH_KEY_HEX = "0f" * 32  # 32 bytes，測試專用
 USER_HASH_KEY = bytes.fromhex(USER_HASH_KEY_HEX)
+REDIS_URL = "unix:///run/redis/redis-server.sock?db=0"  # 測試不會真的連線
 
 
 def station(station_id, name, lat=25.0330, lng=121.5654, **overrides):
@@ -157,13 +159,25 @@ class SpyReply:
             raise self.fail_on[reply_token]
 
 
+_DEFAULT_LIMITER = object()
+
+
 def make_client(
-    config=CONFIG, reply=None, repository=None, store=None, key=USER_HASH_KEY
+    config=CONFIG,
+    reply=None,
+    repository=None,
+    store=None,
+    key=USER_HASH_KEY,
+    limiter=_DEFAULT_LIMITER,
+    monotonic=None,
 ):
     if repository is None:
         repository = InMemoryStationRepository(STATIONS)
     if store is None:
         store = InMemoryLineEventStore(clock=lambda: NOW)
+    if limiter is _DEFAULT_LIMITER:
+        limiter = InMemoryRateLimiter(limit=1000)  # 一般測試不受限流影響
+    extra = {} if monotonic is None else {"monotonic": monotonic}
     app = FastAPI()
     app.include_router(
         create_line_router(
@@ -171,8 +185,10 @@ def make_client(
             repository=repository,
             event_store=store,
             user_hash_key=key,
+            rate_limiter=limiter,
             reply_func=reply,
             clock=lambda: NOW,
+            **extra,
         )
     )
 
@@ -852,6 +868,137 @@ def test_logs_never_contain_user_hash(caplog):
     assert user_hash(USER_ID, USER_HASH_KEY) not in caplog.text
 
 
+# ================================================================ 限流（LINE-2c）
+
+
+class Ticker:
+    """可控制的 monotonic 時鐘（測試日誌節流）。"""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _texts(n, start=0):
+    return [
+        text_event("說明", reply_token=f"rt-{i}", event_id=f"01RL{i:04d}")
+        for i in range(start, start + n)
+    ]
+
+
+def test_rate_limit_allows_up_to_limit_then_replies_once_then_stays_silent():
+    spy = SpyReply()
+    repository = RecordingRepository()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    limiter = InMemoryRateLimiter(limit=3)
+    client = make_client(reply=spy, repository=repository, store=store, limiter=limiter)
+    events = [
+        text_event("市政府", reply_token=f"rt-{i}", event_id=f"01RL{i:04d}")
+        for i in range(6)
+    ]
+    for event in events:
+        assert post(client, payload(event)).status_code == 200
+    replies = [text for _, text in spy.calls]
+    assert len(replies) == 4  # 3 則正常回覆＋第 4 則「太頻繁」；第 5、6 則不回覆
+    assert replies[3] == line_webhook.RATE_LIMITED_TEXT
+    assert line_webhook.RATE_LIMITED_TEXT not in replies[:3]
+    assert repository.queries == 3  # 被限流的訊息不查詢
+    assert {store.status_of(f"01RL{i:04d}") for i in range(6)} == {"done"}
+
+
+def test_rate_limit_counts_only_new_message_events():
+    limiter = InMemoryRateLimiter(limit=1000)
+    client = make_client(reply=SpyReply(), limiter=limiter)
+    first = text_event("說明", event_id="01ONCE")
+    post(client, payload(first, follow_event(), base_event("brand_new")))
+    post(client, payload(first))  # LINE 重送：冪等先擋下，不計入限流
+    assert limiter.hits == 1
+
+
+def test_rate_limiter_unavailable_fails_closed_without_querying(caplog):
+    spy = SpyReply()
+    repository = RecordingRepository()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    limiter = InMemoryRateLimiter(available=False)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        response = post(
+            make_client(reply=spy, repository=repository, store=store, limiter=limiter),
+            payload(text_event("市政府", event_id="01DOWN"), follow_event()),
+        )
+    assert response.status_code == 200
+    assert spy.calls == [("reply-token-1", line_webhook.BUSY_TEXT)]
+    assert repository.queries == 0
+    assert store.status_of("01DOWN") == "failed"
+    assert store.status_of("01EVT3") == "done"  # follow 不受限流影響
+    assert "rate_limiter_unavailable" in caplog.text
+
+
+def test_rate_limiter_unavailable_log_is_throttled(caplog):
+    ticker = Ticker()
+    client = make_client(
+        reply=SpyReply(), limiter=InMemoryRateLimiter(available=False), monotonic=ticker
+    )
+    with caplog.at_level(logging.WARNING, logger="line_webhook"):
+        for event in _texts(5):
+            post(client, payload(event))
+        ticker.now += 59
+        post(client, payload(*_texts(1, start=5)))
+        ticker.now += 1
+        post(client, payload(*_texts(1, start=6)))
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if "rate_limiter_unavailable" in r.getMessage()
+    ]
+    assert len(lines) == 2  # 第一次＋60 秒後一次
+    assert "略過 0 次" in lines[0]
+    assert "略過 5 次" in lines[1]  # 期間的 4＋1 則
+
+
+def test_message_without_user_id_is_not_processed(caplog):
+    spy = SpyReply()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    event = text_event("說明", event_id="01NOUSER")
+    event["source"] = {"type": "group", "groupId": "C" + "0" * 32}
+    with caplog.at_level(logging.WARNING, logger="line_webhook"):
+        post(make_client(reply=spy, store=store), payload(event))
+    assert spy.calls == []
+    assert store.status_of("01NOUSER") == "done"
+    assert "沒有 userId" in caplog.text
+
+
+def test_missing_rate_limiter_fails_closed():
+    spy = SpyReply()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    response = post(
+        make_client(reply=spy, store=store, limiter=None), payload(text_event("說明"))
+    )
+    assert response.status_code == 503
+    assert spy.calls == [] and store.events == {}
+
+
+def test_rate_limit_uses_hashed_user_and_clock_window():
+    limiter = InMemoryRateLimiter(limit=1000)
+    post(make_client(reply=SpyReply(), limiter=limiter), payload(text_event("說明")))
+    expected_window = int(NOW.timestamp()) // 60
+    assert list(limiter.counts) == [
+        f"yb:rl:{user_hash(USER_ID, USER_HASH_KEY)}:{expected_window}"
+    ]
+
+
+def test_throttled_log_interval():
+    ticker = Ticker()
+    log = line_webhook.ThrottledLog(60, ticker)
+    assert log.check() == (True, 0)
+    assert log.check() == (False, 0)
+    ticker.now += 59.9
+    assert log.check() == (False, 0)
+    ticker.now += 0.1
+    assert log.check() == (True, 2)
+
+
 # ================================================================ 日誌不含機密
 
 
@@ -1083,6 +1230,7 @@ def test_production_app_with_line_keys_verifies_signature():
             "LINE_CHANNEL_SECRET": SECRET,
             "LINE_CHANNEL_ACCESS_TOKEN": TOKEN,
             "YOUBIKE_USER_HMAC_KEY": USER_HASH_KEY_HEX,
+            "YOUBIKE_REDIS_URL": REDIS_URL,
         }
     )
     client = TestClient(app)
@@ -1100,10 +1248,37 @@ def test_production_app_without_user_hash_key_fails_closed_and_warns(caplog):
                 "LINE_CHANNEL_SECRET": SECRET,
                 "LINE_CHANNEL_ACCESS_TOKEN": TOKEN,
                 "YOUBIKE_USER_HMAC_KEY": bad_key,
+                "YOUBIKE_REDIS_URL": REDIS_URL,
             }
         )
     assert "YOUBIKE_USER_HMAC_KEY 未設定或格式錯誤" in caplog.text
     assert bad_key not in caplog.text
+    assert post(TestClient(app), payload()).status_code == 503
+
+
+@pytest.mark.parametrize(
+    "redis_url, log_text",
+    [
+        (None, "YOUBIKE_REDIS_URL 未設定"),
+        ("   ", "YOUBIKE_REDIS_URL 未設定"),
+        ("ftp://secret-host/0", "YOUBIKE_REDIS_URL 格式錯誤"),
+    ],
+)
+def test_production_app_without_redis_fails_closed_but_api_starts(
+    redis_url, log_text, caplog
+):
+    environ = {
+        "YOUBIKE_DATABASE_URL": "postgresql:///youbike",
+        "LINE_CHANNEL_SECRET": SECRET,
+        "LINE_CHANNEL_ACCESS_TOKEN": TOKEN,
+        "YOUBIKE_USER_HMAC_KEY": USER_HASH_KEY_HEX,
+    }
+    if redis_url is not None:
+        environ["YOUBIKE_REDIS_URL"] = redis_url
+    with caplog.at_level(logging.WARNING, logger="app_main"):
+        app = app_main.create_production_app(environ)  # 不丟例外：REST API 照常啟動
+    assert log_text in caplog.text
+    assert "secret-host" not in caplog.text
     assert post(TestClient(app), payload()).status_code == 503
 
 
