@@ -11,7 +11,9 @@ from redis.connection import UnixDomainSocketConnection
 
 from rate_limiter import (
     KEY_TTL_SECONDS,
+    POOL_WAIT_SECONDS,
     RATE_LIMIT_MAX,
+    REDIS_MAX_CONNECTIONS,
     InMemoryRateLimiter,
     RateLimitDecision,
     RateLimiter,
@@ -21,6 +23,7 @@ from rate_limiter import (
     decide,
     rate_limit_key,
     read_redis_url,
+    validate_redis_url,
     window_of,
 )
 
@@ -218,6 +221,10 @@ def test_build_redis_client_settings():
     assert kwargs["socket_timeout"] == 0.2
     assert kwargs["socket_connect_timeout"] == 0.2
     assert client.get_retry().get_retries() == 0
+    assert kwargs["retry"].get_retries() == 0
+    assert type(client.connection_pool) is redis.BlockingConnectionPool
+    assert client.connection_pool.max_connections == REDIS_MAX_CONNECTIONS == 8
+    assert client.connection_pool.timeout == POOL_WAIT_SECONDS == 0.2
 
 
 def test_build_redis_client_tries_to_connect_only_once(monkeypatch):
@@ -235,9 +242,79 @@ def test_build_redis_client_tries_to_connect_only_once(monkeypatch):
     assert len(attempts) == 1
 
 
-def test_build_redis_client_rejects_unknown_scheme():
-    with pytest.raises(ValueError):
-        build_redis_client("ftp://example/0")
+@pytest.mark.parametrize(
+    "url",
+    [
+        "redis://127.0.0.1:6379/0",  # TCP
+        "redis:///0",  # TCP（不寫主機時 redis-py 預設連 localhost:6379）
+        "rediss://ybapi:secret@cache.example:6380/0",  # TLS
+        "ftp://example/0",
+        "unix://localhost/run/redis/redis-server.sock",  # 指定主機
+        "unix://",
+        "unix:///run/redis/",
+        "unix://run/redis/redis-server.sock",  # 「run」會被當成主機
+        "unix:///run/redis/redis-server.sock?socket_timeout=5",
+        "unix:///run/redis/redis-server.sock?socket_connect_timeout=9",
+        "unix:///run/redis/redis-server.sock?db=0&socket_timeout=5",
+        "unix:///run/redis/redis-server.sock?retry_on_timeout=true",
+        "unix:///run/redis/redis-server.sock?max_connections=1000",
+        "unix:///run/redis/redis-server.sock?db=0&db=1",  # 重複
+        "unix:///run/redis/redis-server.sock?db=a",
+        "unix:///run/redis/redis-server.sock?db=-1",
+        "unix:///run/redis/redis-server.sock?db",
+        "unix:///run/redis/redis-server.sock#frag",
+        "unix://[bad/x",
+    ],
+)
+def test_redis_url_is_restricted_to_unix_socket(url):
+    # 第一道：URL 驗證本身就要拒絕（不能只靠建立後的第二道檢查）
+    with pytest.raises(ValueError) as info:
+        validate_redis_url(url)
+    assert "secret" not in str(info.value) and "cache.example" not in str(info.value)
+    with pytest.raises(ValueError) as info:
+        build_redis_client(url)
+    assert "secret" not in str(info.value) and "cache.example" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "unix:///run/redis/redis-server.sock",
+        "unix:///run/redis/redis-server.sock?db=0",
+        "unix:///run/redis/redis-server.sock?db=3",
+        "unix://ybapi:p%40ss@/run/redis/redis-server.sock?db=0",  # ACL 帳號密碼
+        "  unix:///run/redis/redis-server.sock?db=0  ",
+    ],
+)
+def test_redis_url_accepts_unix_socket_with_db_and_credentials(url):
+    validate_redis_url(url)
+    client = build_redis_client(url)
+    kwargs = client.connection_pool.connection_kwargs
+    assert kwargs["path"] == "/run/redis/redis-server.sock"
+    assert kwargs["socket_timeout"] == kwargs["socket_connect_timeout"] == 0.2
+
+
+def test_redis_url_credentials_are_passed_to_client():
+    client = build_redis_client("unix://ybapi:p%40ss@/run/redis/redis-server.sock?db=0")
+    kwargs = client.connection_pool.connection_kwargs
+    assert (kwargs["username"], kwargs["password"]) == ("ybapi", "p@ss")
+
+
+def test_pool_exhaustion_fails_closed_after_short_wait(monkeypatch):
+    """連線池 8 條都在使用中：第 9 個請求最多等 POOL_WAIT_SECONDS，之後回報無法使用。"""
+    import time
+
+    monkeypatch.setattr(UnixDomainSocketConnection, "connect", lambda self: None)
+    client = build_redis_client("unix:///run/redis/redis-server.sock")
+    pool = client.connection_pool
+    held = [pool.get_connection() for _ in range(REDIS_MAX_CONNECTIONS)]
+    started = time.monotonic()
+    with pytest.raises(RateLimiterUnavailableError):
+        RedisRateLimiter(client).hit(HASH_A, NOW)
+    elapsed = time.monotonic() - started
+    assert POOL_WAIT_SECONDS * 0.9 <= elapsed < 2
+    for conn in held:
+        pool.release(conn)
 
 
 # ================================================================ 記憶體實作
@@ -248,3 +325,16 @@ def test_in_memory_unavailable():
     with pytest.raises(RateLimiterUnavailableError):
         limiter.hit(HASH_A, NOW)
     assert limiter.hits == 0
+
+
+def test_effective_settings_are_checked_even_if_url_validation_is_bypassed(monkeypatch):
+    """第二道檢查：就算 URL 驗證被拿掉，URL 參數蓋掉逾時、或改成 TCP，建立用戶端時仍會被拒。"""
+    import rate_limiter
+
+    monkeypatch.setattr(rate_limiter, "validate_redis_url", lambda url: None)
+    for url in (
+        "unix:///run/redis/redis-server.sock?socket_timeout=5",
+        "redis://127.0.0.1:6379/0",
+    ):
+        with pytest.raises(ValueError):
+            build_redis_client(url)

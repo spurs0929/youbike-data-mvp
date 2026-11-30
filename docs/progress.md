@@ -4,11 +4,11 @@
 整體架構與後續規劃以「YouBike 2.0 專案設計定版 v1.3」為準，本文件只記錄已實作的部分。
 
 - 最後更新：2026-11-29
-- 測試數量：901 項（transform 28、collect 39、schema 61、schema_002 65、migration_files 8、check_health 13、snapshot 100、
-  snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 97、line_commands 48、
-  line_store 26、rate_limiter 32、deploy_api 49）。
-  未設定測試資料庫時 Linux 為 705 passed、196 skipped（schema、schema_002、snapshot_job_db、repository_db、api_db 共 196 項需要資料庫）；
-  Windows 本機另有 3 項 skip，預期為 702 passed、199 skipped。
+- 測試數量：957 項（transform 28、collect 39、schema 61、schema_002 65、migration_files 8、check_health 13、snapshot 100、
+  snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 99、line_commands 48、
+  line_store 26、rate_limiter 58、rate_limiter_redis 28、deploy_api 49）。
+  未設定測試資料庫與測試 Redis 時 Linux 為 733 passed、224 skipped（需要資料庫 196 項：schema、schema_002、snapshot_job_db、
+  repository_db、api_db；需要真實 Redis 28 項：rate_limiter_redis）；Windows 本機另有 3 項 skip，預期為 730 passed、227 skipped。
 
 ---
 
@@ -721,6 +721,35 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
   記憶體版不模擬故障、拿掉逾時、fail-closed 改 fail-open、已超過也回「太頻繁」、非訊息事件也計數、沒有限流器仍允許、
   日誌不節流、沒有 userId 不擋、app_main 不傳限流器、URL 格式錯誤沒接住。共 17 項全部被抓到。
 - **尚未做**：VM 安裝 Redis（設計 4.4、資源門檻 4.5）、GitHub Actions 真 Redis 整合測試、`/ready/line`。
+
+### LINE-2c 修正：Redis URL 限制、有界連線池、真實 Redis＋ACL 測試（2026-11-30）
+
+外部審查（GPT，對 `b2943fb`）＋ Claude 以真實 Redis 實測後的修正。
+
+- **實測發現（真實 Redis 7.0.15，與 VM 同版 `5:7.0.15-1ubuntu0.24.04.5`）**：redis-py 的 `incr()` 送出的是
+  **`INCRBY key 1`**。設計文件原本的 ACL（`+incr +expire +multi +exec +ping`）會讓限流全部 `NoPermissionError`、
+  一律 fail-closed。fakeredis 不檢查 ACL，所以單元測試全過也抓不到。**ACL 改為**
+  `-@all +incrby +expire +multi +exec +ping ~yb:rl:* resetchannels`（不需要 `+incr`）。
+- **Redis URL 只接受 `unix://`**（審查 P1）：原本 `redis://`、`rediss://` 也能建立用戶端；而且 redis-py 的 URL 參數
+  優先於程式設定，實測 `?socket_timeout=5&socket_connect_timeout=9` 會把 0.2 秒蓋成 5／9 秒。現在 query 只允許一個
+  `db=<數字>`（拒絕重複、其他參數、主機、`#`、相對路徑），帳號密碼可寫在 URL（ACL 需要）；錯誤訊息與日誌不含 URL。
+  建立後再檢查一次實際生效的設定（Unix socket、兩個逾時 0.2 秒、重試 0 次、連線池）。格式錯誤時 webhook 503、REST API 照常。
+- **有界連線池**（審查 P2）：`BlockingConnectionPool`，最多 8 條（redis-py 預設 100）；借不到連線最多等 0.2 秒，等不到
+  → fail-closed。三個逾時各自獨立（借連線、建立連線、單次讀寫各 0.2 秒），**不保證整次 hit() 在 0.2 秒內完成**。
+- **真實 Redis 整合測試 `tests/test_rate_limiter_redis.py`（28 項）**：`YOUBIKE_TEST_REDIS_URL`（API 帳號）與
+  `YOUBIKE_TEST_REDIS_ADMIN_URL`（測試管理帳號）都沒設定時 skip；只設定一個、連不上、密碼錯或 ACL 不符時失敗。
+  內容：計數與判斷、`EXPIRE NX`、伺服器設定（`port 0`、不持久化、16 MB、noeviction）、ACL 允許 5 個指令、
+  拒絕 16 種（含 `INCR`、`GET`、`SET`、`DEL`、`EVAL`、`XGROUP`、`CONFIG`、`FLUSHALL`、`FLUSHDB`、`ACL`、其他前綴的 key）、
+  密碼錯誤與未認證 fail-closed、連線池用盡後 fail-closed 並恢復。**不污染正式資料**：每個測試用隨機 64 碼 key、
+  靠 120 秒 TTL 消失；不執行 FLUSHDB／FLUSHALL；破壞性指令只用管理帳號的 `ACL DRYRUN` 檢查，不實際執行；不放寬 API 帳號權限。
+  反向驗證：ACL 改回 `+incr` → 6 項失敗；API 帳號全開 → 17 項失敗。
+- **重啟恢復（手動實測，列入部署驗收）**：Redis 執行中 → 正常；`SHUTDOWN NOSAVE` 後 → 立即 fail-closed（ConnectionError）；
+  重新啟動、不重建用戶端 → 恢復正常，計數從 0 開始（沒有持久化，屬預期）。
+- **測試**：`test_rate_limiter.py` 32 → 58 項、`test_line_webhook.py` 97 → 99 項、新增 `test_rate_limiter_redis.py` 28 項。
+- **突變測試**：URL 允許 TCP、不限制 query、不擋重複 `db`、不檢查 `db` 數字、不擋主機、第二道檢查漏逾時、漏連線類型、
+  連線上限改 100、等待改 20 秒、拿掉等待、拿掉上限、拿掉 `Retry(NoBackoff(), 0)`、拿掉 `NX`。13 項全部被抓到（含真實 Redis 測試）；
+  LINE-2c 原本的 17 項仍全部被抓到。
+- **延後**：審查 P2「Redis 無法使用時回覆失敗的日誌分類」與審查第 3 項（每事件 `outcome=`）、INFO 日誌輸出一起處理。
 
 ---
 

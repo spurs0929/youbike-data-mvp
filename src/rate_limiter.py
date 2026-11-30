@@ -13,7 +13,17 @@
   - 任何 Redis 錯誤（連線失敗、逾時、`noeviction` 記憶體已滿、`EXEC` 結果不確定）都**不重試**，
     直接回報無法使用：重試可能讓 `INCR` 重複執行（INCR 不是冪等的），也會拖慢 fail-closed。
 - `build_redis_client()`：redis-py 預設會自動重試（2026-11-30 實測 redis 8.2.0 預設 10 次），
-  這裡明確傳入 `Retry(NoBackoff(), 0)`，並以測試確認連線錯誤時只嘗試 1 次。逾時 0.2 秒。
+  這裡明確傳入 `Retry(NoBackoff(), 0)`，並以測試確認連線錯誤時只嘗試 1 次。
+  - URL 只接受 `unix://`（設計：只用 Unix socket、不開 TCP），query 只允許一個 `db`：
+    redis-py 的 URL 參數優先於程式傳入的同名設定（例如 `?socket_timeout=5` 會蓋掉 0.2），所以一律拒絕。
+    帳號密碼可寫在 URL（ACL 需要）；任何錯誤訊息都不含 URL。建立後再檢查一次實際生效的設定。
+  - 連線池：BlockingConnectionPool，最多 REDIS_MAX_CONNECTIONS 條；借不到連線時最多等 POOL_WAIT_SECONDS，
+    等不到 → 無法使用（fail-closed）。
+  - 三個逾時各自獨立：借連線等待（0.2 秒）、建立連線（0.2 秒）、單次讀寫（0.2 秒）。
+    一次 hit() 可能經過多個階段，**不保證整次在 0.2 秒內完成**；不另設整體期限。
+- ACL：redis-py 的 `incr()` 送出的是 `INCRBY key 1`，所以 ACL 必須允許 `+incrby`（不需要 `+incr`）。
+  2026-11-30 以真實 Redis 7.0.15 實測：只允許 `+incr` 時限流全部被拒（NoPermissionError）。
+  建議的 ACL：`-@all +incrby +expire +multi +exec +ping ~yb:rl:* resetchannels`。
 - `InMemoryRateLimiter`：測試用，規則相同，可模擬後端無法使用。
 
 Key：`yb:rl:{user_hash 64 碼}:{時間窗編號}`。只放 HMAC 值，不放原始 LINE userId。
@@ -36,7 +46,9 @@ RATE_LIMIT_MAX = 10  # 每位使用者每個時間窗最多幾則（暫定，202
 RATE_LIMIT_WINDOW_SECONDS = 60
 KEY_TTL_SECONDS = 120  # 時間窗再多留一個時間窗
 KEY_PREFIX = "yb:rl:"
-SOCKET_TIMEOUT_SECONDS = 0.2
+SOCKET_TIMEOUT_SECONDS = 0.2  # 建立連線、單次讀寫各自的上限
+REDIS_MAX_CONNECTIONS = 8
+POOL_WAIT_SECONDS = 0.2  # 連線池滿時等待可用連線的上限
 REDIS_URL_ENV = "YOUBIKE_REDIS_URL"
 
 _USER_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -102,19 +114,73 @@ def read_redis_url(environ: Mapping[str, str] | None = None) -> str | None:
     return env.get(REDIS_URL_ENV, "").strip() or None
 
 
+def validate_redis_url(url: str) -> None:
+    """只接受 unix://（可含帳號密碼）、絕對路徑、query 最多一個 db=<數字>。
+
+    不合格時丟 ValueError；訊息只描述原因，不含 URL（可能帶密碼）。
+    """
+    from urllib.parse import parse_qsl, urlsplit
+
+    try:
+        parts = urlsplit(url.strip())
+        query = parse_qsl(
+            parts.query, keep_blank_values=True, strict_parsing=bool(parts.query)
+        )
+        hostname = parts.hostname
+    except ValueError:
+        raise ValueError("Redis URL 無法解析") from None
+    if parts.scheme != "unix":
+        raise ValueError("Redis URL 只允許 unix://（Unix socket），不允許 TCP 或 TLS")
+    if hostname:
+        raise ValueError("Unix socket URL 不可指定主機")
+    if not parts.path.startswith("/") or parts.path.endswith("/"):
+        raise ValueError("Unix socket 路徑必須是絕對路徑的檔案")
+    if parts.fragment:
+        raise ValueError("Redis URL 不可含 #")
+    names = [name for name, _ in query]
+    if any(name != "db" for name in names):
+        raise ValueError("Redis URL 參數只允許 db（逾時等設定不可由 URL 覆寫）")
+    if len(names) > 1:
+        raise ValueError("Redis URL 參數 db 不可重複")
+    if query and not query[0][1].isdigit():
+        raise ValueError("Redis URL 參數 db 必須是非負整數")
+
+
 def build_redis_client(url: str):
-    """建立同步 redis 用戶端：停用自動重試、逾時 0.2 秒。不在這裡連線（第一個指令時才連）。"""
+    """建立同步 redis 用戶端（不在這裡連線，第一個指令時才連）。
+
+    驗證 URL → 有界連線池（停用自動重試、逾時 0.2 秒）→ 再檢查一次實際生效的設定。
+    任何不符都丟 ValueError（訊息不含 URL）。
+    """
     import redis
     from redis.backoff import NoBackoff
+    from redis.connection import BlockingConnectionPool, UnixDomainSocketConnection
     from redis.retry import Retry
 
-    return redis.Redis.from_url(
-        url,
+    validate_redis_url(url)
+    pool = BlockingConnectionPool.from_url(
+        url.strip(),
+        max_connections=REDIS_MAX_CONNECTIONS,
+        timeout=POOL_WAIT_SECONDS,
         retry=Retry(NoBackoff(), 0),
         retry_on_timeout=False,
         socket_timeout=SOCKET_TIMEOUT_SECONDS,
         socket_connect_timeout=SOCKET_TIMEOUT_SECONDS,
     )
+    client = redis.Redis(connection_pool=pool, retry=Retry(NoBackoff(), 0))
+
+    kwargs = pool.connection_kwargs
+    if (
+        pool.connection_class is not UnixDomainSocketConnection
+        or kwargs.get("socket_timeout") != SOCKET_TIMEOUT_SECONDS
+        or kwargs.get("socket_connect_timeout") != SOCKET_TIMEOUT_SECONDS
+        or kwargs["retry"].get_retries() != 0
+        or client.get_retry().get_retries() != 0
+        or pool.max_connections != REDIS_MAX_CONNECTIONS
+        or pool.timeout != POOL_WAIT_SECONDS
+    ):
+        raise ValueError("Redis 用戶端設定不符預期（Unix socket、逾時、重試或連線池）")
+    return client
 
 
 class RedisRateLimiter:

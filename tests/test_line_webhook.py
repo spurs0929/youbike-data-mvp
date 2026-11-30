@@ -1262,6 +1262,11 @@ def test_production_app_without_user_hash_key_fails_closed_and_warns(caplog):
         (None, "YOUBIKE_REDIS_URL 未設定"),
         ("   ", "YOUBIKE_REDIS_URL 未設定"),
         ("ftp://secret-host/0", "YOUBIKE_REDIS_URL 格式錯誤"),
+        ("redis://ybapi:secret-host@127.0.0.1:6379/0", "YOUBIKE_REDIS_URL 格式錯誤"),
+        (
+            "unix:///run/redis/r.sock?socket_timeout=5&p=secret-host",
+            "YOUBIKE_REDIS_URL 格式錯誤",
+        ),
     ],
 )
 def test_production_app_without_redis_fails_closed_but_api_starts(

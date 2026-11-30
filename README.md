@@ -50,6 +50,7 @@ tests/
   test_migration_files.py  migration 檔的靜態檢查（不需要資料庫）
   test_line_store.py  LINE-2b：事件紀錄記憶體實作的狀態規則（不需要資料庫）
   test_rate_limiter.py  LINE-2c：限流（fakeredis，不需要真的 Redis）
+  test_rate_limiter_redis.py  LINE-2c：真實 Redis＋Unix socket＋ACL（需要測試 Redis，未設定時 skip）
 docs/
   progress.md   開發紀錄與設計決策
   schema.md     資料表規格與約束
