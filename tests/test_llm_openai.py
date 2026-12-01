@@ -28,11 +28,13 @@ import llm_openai
 from llm_agent import MAX_OUTPUT_TOKENS, LlmAgent, ModelResponse
 from llm_openai import (
     API_KEY_ENV,
+    KNOWN_BLOCKED_ENV,
     MODEL,
     OPENAI_BASE_URL,
     OpenAiCallError,
     OpenAiModelClient,
     SetupResult,
+    _create_openai_client,
     create_openai_client,
 )
 from repository import InMemoryStationRepository, StationStatus
@@ -138,13 +140,19 @@ def ok(output=None, **kw):
     return httpx2.Response(200, json=response_body(output or [message_item()], **kw))
 
 
+@pytest.fixture(autouse=True)
+def _no_sslkeylogfile(monkeypatch):
+    # 開發者環境若設了 SSLKEYLOGFILE，轉接器會拒絕啟用；本檔的測試一律在沒有它的情況下執行
+    monkeypatch.delenv("SSLKEYLOGFILE", raising=False)
+
+
 @pytest.fixture
 def with_key(monkeypatch):
     monkeypatch.setenv(API_KEY_ENV, FAKE_KEY)
 
 
 def make_client(recorder) -> OpenAiModelClient:
-    result = create_openai_client(transport=httpx2.MockTransport(recorder))
+    result = _create_openai_client(_transport=httpx2.MockTransport(recorder))
     assert result.reason == "ok"
     assert result.client is not None
     return result.client
@@ -206,31 +214,78 @@ def test_invalid_key_disables_llm_without_echo(monkeypatch, value):
         "OPENAI_WEBHOOK_SECRET",
         "OPENAI_API_TYPE",
         "AZURE_OPENAI_ENDPOINT",
-        "openai_base_url",  # Windows 的環境變數不分大小寫
+        "SSLKEYLOGFILE",
     ],
 )
-def test_any_other_openai_env_disables_llm(monkeypatch, with_key, name):
+def test_known_env_is_reported_as_constant(monkeypatch, with_key, name):
     secret_value = "https://evil.example/" + "SECRETVALUE123456"
     monkeypatch.setenv(name, secret_value)
     result = create_openai_client()
     assert result.client is None
     assert result.reason == "unsafe_env"
-    assert result.blocked_env == (name,)
+    assert result.blocked_known == (name,)
+    assert result.blocked_other == 0
+    # 回報的字串是程式碼常數本身，不是從環境取得的名稱
+    assert any(result.blocked_known[0] is constant for constant in KNOWN_BLOCKED_ENV)
     assert_no_leak(repr(result), "SECRETVALUE123456")
     assert_no_leak(repr(result))
+
+
+def test_known_env_in_lowercase_is_reported_as_constant(monkeypatch, with_key):
+    # Windows 的環境變數不分大小寫；回報的是大寫常數，不是原本的小寫名稱
+    monkeypatch.setenv("openai_base_url", "x")
+    result = create_openai_client()
+    assert (result.reason, result.blocked_known, result.blocked_other) == (
+        "unsafe_env",
+        ("OPENAI_BASE_URL",),
+        0,
+    )
+    assert "openai_base_url" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "OPENAI_" + FAKE_KEY.replace("-", "_"),  # 名稱本身被誤設成秘密
+        "AZURE_OPENAI_" + FAKE_KEY.replace("-", "_"),
+        "openai_future_setting",
+        "OPENAI_API_KEY_BACKUP",
+    ],
+)
+def test_unknown_env_is_counted_without_name(monkeypatch, with_key, name):
+    monkeypatch.setenv(name, "1")
+    result = create_openai_client()
+    assert result.client is None
+    assert result.reason == "unsafe_env"
+    assert result.blocked_known == ()
+    assert result.blocked_other == 1
+    text = repr(result) + str(result)
+    assert name not in text
+    assert name.upper() not in text
+    assert_no_leak(text, FAKE_KEY.replace("-", "_"))
+
+
+def test_known_and_unknown_env_together(monkeypatch, with_key):
+    monkeypatch.setenv("SSLKEYLOGFILE", "/tmp/x")
+    monkeypatch.setenv("OPENAI_LOG", "debug")
+    monkeypatch.setenv("OPENAI_ZZZ_ONE", "1")
+    monkeypatch.setenv("AZURE_OPENAI_ZZZ_TWO", "1")
+    result = create_openai_client()
+    assert result.blocked_known == ("OPENAI_LOG", "SSLKEYLOGFILE")
+    assert result.blocked_other == 2
 
 
 def test_base_url_env_sends_nothing(monkeypatch, with_key):
     monkeypatch.setenv("OPENAI_BASE_URL", "https://evil.example/v1")
     recorder = Recorder(ok())
-    result = create_openai_client(transport=httpx2.MockTransport(recorder))
+    result = _create_openai_client(_transport=httpx2.MockTransport(recorder))
     assert result.client is None
     assert recorder.requests == []
 
 
 def test_base_url_is_fixed_even_if_env_check_is_bypassed(monkeypatch, with_key):
     # 第二層防護：就算環境變數檢查被拿掉，SDK 也不會讀 OPENAI_BASE_URL
-    monkeypatch.setattr(llm_openai, "blocked_environment", lambda environ=None: ())
+    monkeypatch.setattr(llm_openai, "blocked_environment", lambda environ=None: ((), 0))
     monkeypatch.setenv("OPENAI_BASE_URL", "https://evil.example/v1")
     recorder = Recorder(ok())
     with make_client(recorder) as client:
@@ -238,17 +293,9 @@ def test_base_url_is_fixed_even_if_env_check_is_bypassed(monkeypatch, with_key):
     assert [str(r.url) for r in recorder.requests] == [ENDPOINT]
 
 
-def test_direct_construction_also_checks_environment(monkeypatch):
-    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-Evil: 1")
-    with pytest.raises(RuntimeError) as info:
-        OpenAiModelClient(FAKE_KEY, transport=httpx2.MockTransport(Recorder(ok())))
-    assert_no_leak("".join(traceback.format_exception(info.value)))
-
-
-def test_direct_construction_rejects_invalid_key():
-    with pytest.raises(ValueError) as info:
-        OpenAiModelClient("sk-bad key value 123456789012345")
-    assert "bad key value" not in str(info.value)
+def test_direct_construction_is_refused():
+    with pytest.raises(TypeError):
+        OpenAiModelClient(object(), object())
 
 
 def test_client_error_is_reported_without_details(monkeypatch, with_key):
@@ -401,7 +448,7 @@ def test_unexpected_base_url_after_construction_is_rejected(monkeypatch, with_ke
 
     monkeypatch.setattr(openai, "OpenAI", tampered)
     recorder = Recorder(ok())
-    result = create_openai_client(transport=httpx2.MockTransport(recorder))
+    result = _create_openai_client(_transport=httpx2.MockTransport(recorder))
     assert result == SetupResult(None, "client_error")
     assert built and built[0].is_closed
     assert recorder.requests == []
@@ -705,7 +752,7 @@ import json, logging, sys
 def state(result):
     print(json.dumps({
         "reason": result.reason,
-        "blocked": list(result.blocked_env),
+        "blocked": [list(result.blocked_known), result.blocked_other],
         "sdk_imported": "openai" in sys.modules,
         "root_handlers": len(logging.getLogger().handlers),
         "levels": {n: logging.getLogger(n).level for n in ("openai", "httpx2", "httpcore2")},
@@ -786,7 +833,7 @@ def test_subprocess_debug_logging_end_to_end_has_no_secrets():
     import json, logging, sys, traceback
     logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)
     import httpx2
-    from llm_openai import create_openai_client, OpenAiCallError
+    from llm_openai import _create_openai_client, OpenAiCallError
     KEY = {FAKE_KEY!r}
     ok = {json.dumps(response_body([message_item()]))!r}
     err = {json.dumps(error_body())!r}
@@ -794,7 +841,7 @@ def test_subprocess_debug_logging_end_to_end_has_no_secrets():
                httpx2.Response(401, text=err, headers={{"content-type": "application/json"}})]
     def handler(request):
         return replies.pop(0)
-    result = create_openai_client(transport=httpx2.MockTransport(handler))
+    result = _create_openai_client(_transport=httpx2.MockTransport(handler))
     client = result.client
     kwargs = dict(instructions="sys", input_items=[{{"role": "user", "content": {USER_TEXT!r}}}],
                   tools=None, max_output_tokens=300, timeout=3.0)
@@ -845,3 +892,295 @@ def test_module_has_no_module_level_sdk_import():
         line for line in source.splitlines() if line.startswith(("import ", "from "))
     ]
     assert not any("openai" in line or "httpx" in line for line in top_level)
+
+
+# ---------------------------------------------------------------- 審查修正（c277d860）：例外出口與 locals
+
+ALLOWED_ADAPTER_LOCALS = {"max_output_tokens", "timeout", "category", "result"}
+
+
+def adapter_frames(exc):
+    return [
+        frame
+        for frame, _ in traceback.walk_tb(exc.__traceback__)
+        if Path(frame.f_code.co_filename).name == "llm_openai.py"
+    ]
+
+
+def assert_adapter_locals_clean(exc, *secrets):
+    """本模組在 traceback 裡的 frame：locals 名稱受限，值的 repr 不含秘密。
+    另外用 capture_locals=True 格式化（APM 類工具的作法）再檢查一次。"""
+    frames = adapter_frames(exc)
+    assert frames, "traceback 應該包含 create() 的 frame"
+    for frame in frames:
+        assert set(frame.f_locals) <= ALLOWED_ADAPTER_LOCALS, sorted(frame.f_locals)
+        blob = " ".join(repr(value) for value in frame.f_locals.values())
+        for secret in (FAKE_KEY, *secrets):
+            assert_no_leak(blob, secret)
+    summary = traceback.TracebackException.from_exception(exc, capture_locals=True)
+    for frame in summary.stack:
+        if Path(frame.filename).name != "llm_openai.py":
+            continue
+        assert set(frame.locals or {}) <= ALLOWED_ADAPTER_LOCALS
+        text = " ".join((frame.locals or {}).values())
+        for secret in (FAKE_KEY, *secrets):
+            assert_no_leak(text, secret)
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+
+
+def secret_call(client, *, tools=None):
+    return client.create(
+        instructions=f"系統提示 {CANARY}",
+        input_items=[{"role": "user", "content": USER_TEXT}],
+        tools=tools,
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        timeout=3.0,
+    )
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["closed", "auth_401", "timeout", "malformed", "classify_fails", "bad_tools"],
+)
+def test_every_exception_exit_has_clean_locals(with_key, monkeypatch, scenario):
+    responses = {
+        "auth_401": httpx2.Response(401, json=error_body()),
+        "timeout": httpx2.ReadTimeout(f"t {FAKE_KEY}"),
+        "malformed": httpx2.Response(200, json={"output": "x"}),
+        "classify_fails": httpx2.Response(401, json=error_body()),
+    }
+    client = make_client(Recorder(responses.get(scenario, ok())))
+    tools = None
+    if scenario == "closed":
+        client.close()
+    if scenario == "classify_fails":
+
+        def broken(exc):
+            raise AttributeError(f"module 'openai' has no attribute X {FAKE_KEY}")
+
+        monkeypatch.setattr(llm_openai, "_classify", broken)
+    if scenario == "bad_tools":
+        tools = [object()]  # 組裝參數時 dict(tool) 失敗
+    try:
+        with pytest.raises(OpenAiCallError) as info:
+            secret_call(client, tools=tools)
+    finally:
+        client.close()
+    expected = {
+        "closed": "closed",
+        "auth_401": "auth",
+        "timeout": "timeout",
+        "malformed": "invalid_response",
+        "classify_fails": "unexpected",
+        "bad_tools": "unexpected",
+    }[scenario]
+    assert info.value.category == expected
+    assert_adapter_locals_clean(info.value, CANARY, USER_TEXT)
+    assert_no_leak("".join(traceback.format_exception(info.value)))
+
+
+def test_classify_fallback_when_sdk_lacks_exception_class(with_key, monkeypatch):
+    import openai
+
+    monkeypatch.delattr(openai, "RateLimitError")
+    recorder = Recorder(httpx2.Response(429, json=error_body()))
+    with make_client(recorder) as client, pytest.raises(OpenAiCallError) as info:
+        call(client)
+    assert info.value.category == "unexpected"
+    assert info.value.__context__ is None
+    assert_no_leak("".join(traceback.format_exception(info.value)))
+
+
+def test_classify_returning_non_string_falls_back(with_key, monkeypatch):
+    monkeypatch.setattr(llm_openai, "_classify", lambda exc: exc)
+    recorder = Recorder(httpx2.Response(401, json=error_body()))
+    with make_client(recorder) as client, pytest.raises(OpenAiCallError) as info:
+        call(client)
+    assert info.value.category == "unexpected"
+    assert_no_leak(repr(info.value.args))
+
+
+def test_module_has_single_raise_of_call_error():
+    # 工程紀律：OpenAiCallError 只能從 create() 的單一出口丟出
+    import ast
+
+    tree = ast.parse(Path(llm_openai.__file__).read_text(encoding="utf-8"))
+    raises = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Raise)
+        and isinstance(node.exc, ast.Call)
+        and getattr(node.exc.func, "id", None) == "OpenAiCallError"
+    ]
+    assert len(raises) == 1
+
+
+def test_setup_never_raises_and_hides_key(with_key, monkeypatch):
+    import openai
+
+    def boom(**kwargs):
+        raise RuntimeError(f"boom {FAKE_KEY}")
+
+    monkeypatch.setattr(openai, "OpenAI", boom)
+    result = create_openai_client()  # 不丟例外
+    assert result == SetupResult(None, "client_error")
+    assert_no_leak(repr(result))
+
+
+def test_agent_absorbs_adapter_errors(with_key):
+    recorder = Recorder(httpx2.ReadTimeout("t"))
+    with make_client(recorder) as client:
+        result = make_agent(client).respond(USER_TEXT)  # 不丟例外
+    assert result.outcome == "model_error"
+
+
+# ---------------------------------------------------------------- transport 注入（工程紀律，不是安全隔離）
+
+
+def test_public_factory_takes_no_arguments():
+    import inspect
+
+    assert inspect.signature(create_openai_client).parameters == {}
+    with pytest.raises(TypeError):
+        create_openai_client(transport=None)
+
+
+def test_production_code_does_not_use_private_factory():
+    """src/、scripts/ 中除了 llm_openai.py 本身，不得匯入或呼叫 _create_openai_client、
+    不得傳 _transport、不得直接建立 OpenAiModelClient。以 AST 檢查（能抓 import 與屬性存取；
+    字典解包等寫法仍可繞過，所以這是防止誤用的紀律檢查）。"""
+    import ast
+
+    banned_names = {"_create_openai_client", "_build_sdk", "_BUILD_TOKEN"}
+    problems = []
+    for folder in ("src", "scripts"):
+        for path in sorted((ROOT / folder).glob("**/*.py")):
+            if path.name == "llm_openai.py":
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "llm_openai":
+                    names = {alias.name for alias in node.names}
+                    if names & (banned_names | {"*", "OpenAiModelClient"}):
+                        problems.append((path.name, "import"))
+                elif isinstance(node, ast.Attribute) and node.attr in banned_names:
+                    problems.append((path.name, node.attr))
+                elif isinstance(node, ast.keyword) and node.arg == "_transport":
+                    problems.append((path.name, "_transport="))
+    assert problems == []
+
+
+# ---------------------------------------------------------------- TLS（公開 verify 參數、keylog）
+
+
+def test_tls_context_is_created_via_public_api_and_passed_as_verify(
+    with_key, monkeypatch
+):
+    import ssl
+
+    import openai
+
+    created = []
+    real_create = httpx2.create_ssl_context
+
+    def spy_create(**kwargs):
+        context = real_create(**kwargs)
+        created.append((kwargs, context))
+        return context
+
+    passed = []
+    real_client = openai.DefaultHttpxClient
+
+    def spy_client(**kwargs):
+        passed.append(kwargs)
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(httpx2, "create_ssl_context", spy_create)
+    monkeypatch.setattr(openai, "DefaultHttpxClient", spy_client)
+    with make_client(Recorder(ok())):
+        pass
+    ((kwargs, context),) = created
+    assert kwargs == {"verify": True, "trust_env": False}
+    assert passed[0]["verify"] is context
+    assert passed[0]["trust_env"] is False
+    assert passed[0]["follow_redirects"] is False
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    assert context.keylog_filename is None
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["keylog", "no_verify", "optional_verify", "no_hostname", "duck_typed"],
+)
+def test_unsafe_tls_context_disables_llm(with_key, monkeypatch, tamper, tmp_path):
+    import ssl
+
+    real_create = httpx2.create_ssl_context
+
+    def tampered(**kwargs):
+        if tamper == "duck_typed":
+            # 屬性看起來都安全，但不是 ssl.SSLContext
+            return SimpleNamespace(
+                verify_mode=ssl.CERT_REQUIRED, check_hostname=True, keylog_filename=None
+            )
+        context = real_create(**kwargs)
+        if tamper == "keylog":
+            context.keylog_filename = str(tmp_path / "keylog.txt")
+        elif tamper == "no_hostname":
+            context.check_hostname = False
+        elif tamper == "optional_verify":
+            context.verify_mode = ssl.CERT_OPTIONAL  # check_hostname 仍為 True
+        elif tamper == "no_verify":
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        return context
+
+    monkeypatch.setattr(httpx2, "create_ssl_context", tampered)
+    recorder = Recorder(ok())
+    result = _create_openai_client(_transport=httpx2.MockTransport(recorder))
+    assert result == SetupResult(None, "client_error")
+    assert recorder.requests == []
+
+
+def test_subprocess_sslkeylogfile_blocks_without_creating_file(tmp_path):
+    # 不加 -I：Python 只有在沒有忽略環境變數時才會讀 SSLKEYLOGFILE
+    keylog = tmp_path / "keylog.txt"
+    code = f"""
+    import json, ssl, sys
+    sys.path.insert(0, {str(ROOT / "src")!r})
+    from llm_openai import create_openai_client
+    r = create_openai_client()
+    sdk_imported = "openai" in sys.modules
+    print(json.dumps([r.reason, list(r.blocked_known), sdk_imported]))
+    """
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.upper().startswith(("OPENAI_", "AZURE_OPENAI_", "PYTHON"))
+    }
+    env.update({API_KEY_ENV: FAKE_KEY, "SSLKEYLOGFILE": str(keylog)})
+    proc = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(code)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    reason, known, sdk_imported = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert (reason, known, sdk_imported) == ("unsafe_env", ["SSLKEYLOGFILE"], False)
+    assert not keylog.exists()
+    # 對照組：同樣的環境下，標準庫的 create_default_context 確實會建立 keylog 檔
+    control = subprocess.run(
+        [sys.executable, "-c", "import ssl; ssl.create_default_context()"],
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert control.returncode == 0
+    assert keylog.exists()

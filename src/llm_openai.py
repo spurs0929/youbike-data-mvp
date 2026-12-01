@@ -2,32 +2,48 @@
 
 本模組是唯一持有 OpenAI API key 的地方。設計目標是 key 不從任何管道流出：
 
-一、建立 client 之前（create_openai_client）
+一、建立 client（create_openai_client，不丟例外）
 1. 先檢查環境變數，再 import SDK（lazy import）。SDK 在 import 時就會依 OPENAI_LOG 設定日誌，
    建立 client 時會讀 OPENAI_BASE_URL、OPENAI_CUSTOM_HEADERS（可加入任意 header，含 Authorization）、
-   OPENAI_ORG_ID 等。因此除了 OPENAI_API_KEY 以外，只要有任何 OPENAI_* 或 AZURE_OPENAI_* 環境變數
-   存在，就不建立 client、不 import SDK（fail-closed）。回報時只列變數名稱，不含值。
-2. key 只從 OPENAI_API_KEY 讀取；缺少或格式不符 → 不建立 client。任何回傳值、訊息都不含 key、
-   key 的片段或長度。
-3. 結果是 SetupResult：client 為 None 時代表 LLM 不啟用，呼叫端照常提供非 LLM 功能。
+   OPENAI_ORG_ID 等。因此除了 OPENAI_API_KEY 以外，只要有任何 OPENAI_*、AZURE_OPENAI_* 環境變數，
+   或 SSLKEYLOGFILE（TLS 金鑰紀錄檔）存在，就不建立 client、不 import SDK（fail-closed）。
+2. 回報（SetupResult）只含固定代碼：blocked_known 是本模組常數表 KNOWN_BLOCKED_ENV 裡的字串
+   （程式碼字面值，不是環境裡的名稱），其他變數只回報數量 blocked_other。環境變數的原始名稱與值
+   一律不回傳（名稱本身也可能被誤設成秘密）。
+3. key 只從 OPENAI_API_KEY 讀取；缺少或格式不符 → 不建立 client。
+4. 建立過程的任何例外都在本模組內吸收，只回 REASON_CLIENT_ERROR；持有 key 的函式不會丟出例外，
+   key 不會出現在任何 traceback 的 frame locals。
 
-二、client 設定（SDK 3.61.0 原始碼確認過的行為）
-- base_url 固定為官方端點，不讓 SDK 讀 OPENAI_BASE_URL。
-- max_retries=0：不自動重試（重試次數與時間由 llm_agent 控制）。
+二、client 設定（SDK 3.61.0、httpx2 2.14.0 原始碼確認過的行為）
+- base_url 固定為官方端點，不讓 SDK 讀 OPENAI_BASE_URL。max_retries=0。
 - HTTP client：trust_env=False（不讀 HTTPS_PROXY、SSL_CERT_FILE、.netrc 等），
   follow_redirects=False（SDK 預設會跟隨轉址）。
+- TLS：用 httpx2 的公開函式 create_ssl_context(verify=True, trust_env=False) 建立 context
+  （與 httpx2 預設相同的 CA 與 hostname 驗證、各平台的系統憑證），在自己持有的物件上確認
+  驗證模式、hostname 檢查、沒有 keylog 檔，再用公開參數 verify= 傳入；不讀第三方私有屬性。
 - import SDK 之前把 openai、httpx2、httpcore2 logger 設成 WARNING：這些套件在 DEBUG／INFO
   會記錄請求網址、請求流程等資訊；不依賴 SDK 自己的 header 遮罩。
 
-三、每次呼叫（create）
-- 模型 MODEL、reasoning effort none、store=False、include reasoning.encrypted_content
-  （store=False 時若出現 reasoning 項目，下一輪必須帶加密內容才能回放）、timeout 由 llm_agent 傳入。
-- SDK 例外一律轉成 OpenAiCallError(分類)，而且在 except 區塊「之外」才丟出：
-  新例外的 __cause__、__context__ 都是 None，traceback 不會帶出 SDK 例外。
+三、每次呼叫（create）：唯一的例外出口
+- 已關閉檢查、組裝參數、呼叫 SDK、分類錯誤、轉換回應全部在 _invoke() 內完成，_invoke 不丟例外，
+  回傳 (分類, 結果)。_invoke 結束後它的 frame 不會出現在任何 traceback。
+- create() 刪掉 self 與輸入參數後，才在本模組唯一的 raise 丟出 OpenAiCallError(分類)：
+  traceback 中本模組 frame 的 locals 只剩 max_output_tokens、timeout、category、result。
+  例外的 __cause__、__context__ 都是 None，不帶 SDK 例外。
   實測：401 時 SDK 例外的訊息會原樣包含 API 回應內容（OpenAI 會在回應中回顯 key）。
-- 回應轉成 llm_agent.ModelResponse（items 為 dict，保留 call_id、reasoning 等協定欄位）。
+- 錯誤分類本身失敗時，保底為 ERROR_UNEXPECTED（不讓原始 SDK 例外逸出）。
+- 模型、reasoning effort none、store=False、include reasoning.encrypted_content
+  （store=False 時若出現 reasoning 項目，下一輪必須帶加密內容才能回放）、timeout 由 llm_agent 傳入。
 
-四、其他
+四、部署與使用規範（程式無法完全強制）
+- 上一層 llm_agent 的 frame 仍可經由物件屬性走到 key；llm_agent 會吸收例外、不記錄。
+  正式環境與評估腳本不得使用會收集 frame locals 的工具：APM／錯誤追蹤的 locals 收集
+  （例如 Sentry include_local_variables，預設開啟）、rich.traceback(show_locals=True)、
+  stackprinter、cgitb、pdb post-mortem；不得在 pytest 底下用真的 key 執行（-l／--showlocals）。
+- _create_openai_client(_transport=...) 只給測試注入假 transport；正式程式只用 create_openai_client()。
+  tests 有 AST 檢查防止誤用，這是工程紀律檢查，不是強制的安全隔離。
+
+五、其他
 - 本模組不寫任何日誌。__repr__ 不顯示 key；不可 pickle。
 - secret_values 給 LlmAgent 做輸出掃描，是最後一道防線，不是主要防護。
 - close() 釋放 HTTP 連線；可用 with。
@@ -37,9 +53,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
+import ssl
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -56,6 +74,21 @@ API_KEY_ENV = "OPENAI_API_KEY"
 
 # 除了 API_KEY_ENV，這些前綴的環境變數只要存在就不啟用（SDK 會自動讀取其中一部分）
 BLOCKED_ENV_PREFIXES = ("OPENAI_", "AZURE_OPENAI_")
+# 回報時可以列出名稱的已知變數（程式碼常數）；SSLKEYLOGFILE 不屬於上面的前綴，單獨列入
+KNOWN_BLOCKED_ENV = (
+    "OPENAI_BASE_URL",
+    "OPENAI_CUSTOM_HEADERS",
+    "OPENAI_LOG",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT_ID",
+    "OPENAI_ADMIN_KEY",
+    "OPENAI_WEBHOOK_SECRET",
+    "OPENAI_API_TYPE",
+    "OPENAI_API_VERSION",
+    "AZURE_OPENAI_ENDPOINT",
+    "AZURE_OPENAI_API_KEY",
+    "SSLKEYLOGFILE",
+)
 
 # 在 import SDK 之前設成 WARNING 的 logger
 QUIET_LOGGERS = ("openai", "httpx2", "httpcore2")
@@ -90,29 +123,38 @@ class OpenAiCallError(Exception):
 
 @dataclass(frozen=True)
 class SetupResult:
-    """create_openai_client 的結果。不含 key。
+    """create_openai_client 的結果。不含 key、環境變數的原始名稱或值。
 
-    client 為 None 時 LLM 不啟用；reason 是固定代碼；blocked_env 只有環境變數名稱。
+    client 為 None 時 LLM 不啟用；reason 是固定代碼；
+    blocked_known 只含 KNOWN_BLOCKED_ENV 的常數；blocked_other 是其他被擋變數的數量。
     """
 
     client: OpenAiModelClient | None
     reason: str
-    blocked_env: tuple[str, ...] = ()
+    blocked_known: tuple[str, ...] = ()
+    blocked_other: int = 0
 
 
 # ---------------------------------------------------------------- 建立前檢查
 
 
-def blocked_environment(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    """回傳會讓 LLM 不啟用的環境變數名稱（排序過，不含值）。"""
+def blocked_environment(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[tuple[str, ...], int]:
+    """回傳 (已知名稱常數, 其他數量)。已知名稱取自 KNOWN_BLOCKED_ENV，不是環境裡的字串。"""
     env = os.environ if environ is None else environ
-    return tuple(
-        sorted(
-            name
-            for name in env
-            if name != API_KEY_ENV and name.upper().startswith(BLOCKED_ENV_PREFIXES)
-        )
-    )
+    present: set[str] = set()
+    other = 0
+    for name in env:
+        if name == API_KEY_ENV:
+            continue
+        upper = name.upper()
+        if upper in KNOWN_BLOCKED_ENV:
+            present.add(upper)
+        elif upper.startswith(BLOCKED_ENV_PREFIXES):
+            other += 1
+    known = tuple(constant for constant in KNOWN_BLOCKED_ENV if constant in present)
+    return known, other
 
 
 def is_valid_api_key(value: object) -> bool:
@@ -124,62 +166,83 @@ def quiet_third_party_loggers() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
-def create_openai_client(*, transport: Any = None) -> SetupResult:
-    """檢查環境變數與 key，條件都成立才 import SDK 並建立 client。
+def create_openai_client() -> SetupResult:
+    """正式程式使用的入口：檢查環境變數與 key，條件都成立才 import SDK 並建立 client。不丟例外。"""
+    return _create_openai_client()
 
-    一律檢查目前程序的 os.environ（SDK 讀的也是它）。不丟例外。
-    transport 只給測試注入假的 HTTP transport；正式程式不傳。
-    """
-    blocked = blocked_environment()
-    if blocked:
-        return SetupResult(None, REASON_UNSAFE_ENV, blocked)
+
+def _create_openai_client(*, _transport: Any = None) -> SetupResult:
+    """_transport 只給測試注入假的 HTTP transport（見模組說明第四節）。不丟例外。"""
+    known, other = blocked_environment()
+    if known or other:
+        return SetupResult(None, REASON_UNSAFE_ENV, known, other)
     key = os.environ.get(API_KEY_ENV)
     if not key:
         return SetupResult(None, REASON_MISSING_KEY)
     if not is_valid_api_key(key):
         return SetupResult(None, REASON_INVALID_KEY)
-    client = None
-    try:
-        client = OpenAiModelClient(key, transport=transport)
-    except Exception:  # noqa: BLE001 — 不保留例外內容，只回報固定代碼
-        client = None
-    if client is None:
+    sdk = _build_sdk(key, _transport)
+    del key
+    if sdk is None:
         return SetupResult(None, REASON_CLIENT_ERROR)
-    return SetupResult(client, REASON_OK)
+    return SetupResult(OpenAiModelClient(sdk, _BUILD_TOKEN), REASON_OK)
+
+
+def _tls_context_is_safe(context: object) -> bool:
+    return (
+        isinstance(context, ssl.SSLContext)
+        and context.verify_mode == ssl.CERT_REQUIRED
+        and context.check_hostname is True
+        and getattr(context, "keylog_filename", "missing") is None
+    )
+
+
+def _build_sdk(key: str, transport: Any) -> Any:
+    """建立 SDK client；任何失敗都回 None，不丟例外（本函式持有 key）。"""
+    http_client = None
+    try:
+        quiet_third_party_loggers()
+        import httpx2  # lazy import：必須在環境變數檢查與 logger 設定之後
+        import openai
+
+        context = httpx2.create_ssl_context(verify=True, trust_env=False)
+        if not _tls_context_is_safe(context):
+            return None
+        http_client = openai.DefaultHttpxClient(
+            verify=context,
+            trust_env=False,
+            follow_redirects=False,
+            transport=transport,
+        )
+        sdk = openai.OpenAI(
+            api_key=key,
+            base_url=OPENAI_BASE_URL,
+            max_retries=0,
+            http_client=http_client,
+        )
+        if str(sdk.base_url).rstrip("/") != OPENAI_BASE_URL:
+            sdk = None
+    except Exception:  # noqa: BLE001 — 不保留例外內容
+        sdk = None
+    if sdk is None and http_client is not None:
+        with contextlib.suppress(Exception):
+            http_client.close()
+    return sdk
 
 
 # ---------------------------------------------------------------- client
 
+_BUILD_TOKEN = object()
+
 
 class OpenAiModelClient:
-    """llm_agent.ModelClient 的 OpenAI 實作。請用 create_openai_client 建立。"""
+    """llm_agent.ModelClient 的 OpenAI 實作。只能由 create_openai_client 建立。"""
 
     __slots__ = ("_closed", "_sdk")
 
-    def __init__(self, api_key: str, *, transport: Any = None) -> None:
-        if not is_valid_api_key(api_key):
-            raise ValueError("API key 格式不符")
-        # 直接建立時也檢查（create_openai_client 已先檢查過一次）
-        if blocked_environment():
-            raise RuntimeError("存在不允許的 OPENAI_* 環境變數")
-        quiet_third_party_loggers()
-        import openai  # lazy import：必須在環境變數檢查與 logger 設定之後
-
-        http_client = openai.DefaultHttpxClient(
-            trust_env=False, follow_redirects=False, transport=transport
-        )
-        try:
-            sdk = openai.OpenAI(
-                api_key=api_key,
-                base_url=OPENAI_BASE_URL,
-                max_retries=0,
-                http_client=http_client,
-            )
-        except Exception:  # noqa: BLE001
-            sdk = None
-        if sdk is None or str(sdk.base_url).rstrip("/") != OPENAI_BASE_URL:
-            http_client.close()
-            raise RuntimeError("OpenAI client 建立失敗")
+    def __init__(self, sdk: Any, token: object) -> None:
+        if token is not _BUILD_TOKEN:
+            raise TypeError("請用 create_openai_client() 建立")
         self._sdk = sdk
         self._closed = False
 
@@ -214,8 +277,31 @@ class OpenAiModelClient:
         max_output_tokens: int,
         timeout: float,
     ) -> ModelResponse:
-        if self._closed:
-            raise OpenAiCallError(ERROR_CLOSED)
+        category, result = _invoke(
+            self, instructions, input_items, tools, max_output_tokens, timeout
+        )
+        # 唯一的例外出口：先移除可能含 key（經由 self）、canary、使用者訊息的 locals
+        del self, instructions, input_items, tools
+        if category is not None:
+            raise OpenAiCallError(category)
+        return result
+
+
+# ---------------------------------------------------------------- 呼叫與轉換
+
+
+def _invoke(
+    client: OpenAiModelClient,
+    instructions: str,
+    input_items: list[dict[str, Any]],
+    tools: Sequence[Mapping[str, Any]] | None,
+    max_output_tokens: int,
+    timeout: float,
+) -> tuple[str | None, ModelResponse | None]:
+    """呼叫一次模型。不丟例外：回傳 (錯誤分類, None) 或 (None, ModelResponse)。"""
+    try:
+        if client._closed:
+            return ERROR_CLOSED, None
         kwargs: dict[str, Any] = {
             "model": MODEL,
             "instructions": instructions,
@@ -228,26 +314,24 @@ class OpenAiModelClient:
         }
         if tools is not None:
             kwargs["tools"] = [dict(tool) for tool in tools]
-        category = None
-        response = None
         try:
-            response = self._sdk.responses.create(**kwargs)
+            response = client._sdk.responses.create(**kwargs)
         except Exception as exc:  # noqa: BLE001 — 只取分類，不保留例外
-            category = _classify(exc)
-        if category is not None:
-            # 在 except 區塊外丟出：不帶 SDK 例外（__context__ 為 None）
-            raise OpenAiCallError(category)
-        result = None
+            return _safe_classify(exc), None
         try:
-            result = _to_model_response(response)
+            return None, _to_model_response(response)
         except Exception:  # noqa: BLE001
-            result = None
-        if result is None:
-            raise OpenAiCallError(ERROR_INVALID_RESPONSE)
-        return result
+            return ERROR_INVALID_RESPONSE, None
+    except Exception:  # noqa: BLE001 — 參數組裝等非預期錯誤
+        return ERROR_UNEXPECTED, None
 
 
-# ---------------------------------------------------------------- 轉換
+def _safe_classify(exc: BaseException) -> str:
+    try:
+        category = _classify(exc)
+    except Exception:  # noqa: BLE001 — 分類失敗不讓原始例外逸出
+        return ERROR_UNEXPECTED
+    return category if isinstance(category, str) else ERROR_UNEXPECTED
 
 
 def _classify(exc: BaseException) -> str:
