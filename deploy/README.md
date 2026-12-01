@@ -1,6 +1,6 @@
-# 部署（GCP e2-micro）：D0 最小擷取、D1 完整部署、API-3
+# 部署（GCP e2-micro）：D0 最小擷取、D1 完整部署、API-3、LINE Bot
 
-> **D1-a（PostgreSQL 與 4C 排程）、D1-b（固定 IP、網域、Caddy HTTPS）、D1-c（SSH 只經 IAP）、API-3（FastAPI 對外）見文末各節。** 以下到〈更新程式〉為止是 D0 的內容與紀錄。
+> **D1-a（PostgreSQL 與 4C 排程）、D1-b（固定 IP、網域、Caddy HTTPS）、D1-c（SSH 只經 IAP）、API-3（FastAPI 對外）、LINE Bot（`api.env`、Redis、事件日誌）見文末各節。** 以下到〈更新程式〉為止是 D0 的內容與紀錄。
 >
 > **防火牆紀錄更正（2026-11-22）**：D0 時記為「防火牆只開 SSH」有誤。建立 VM 時勾選了「允許 HTTP／HTTPS 流量」，
 > 加上 GCP 預設網路本來就有的規則，實際對外開放的是 SSH（22）、HTTP（80）、HTTPS（443）、RDP（3389）、ICMP。
@@ -235,17 +235,40 @@ du -sh /home/youbike/data
   扣除暫停的 14 分鐘為 1,431；加上安裝 crontab 前手動試跑的 1 筆為 1,432，與實際相符。
 - **A 當時資源**（11/22 UTC 06:20）：available 629 MB、swap 已用 22 MB、磁碟 17%、`data/` 148 MB。
 
-## 更新程式
+## 更新程式（擷取與 4C，`/home/youbike`）
+
+**原則（2026-12-01 起）**：鎖定完整 commit SHA、非互動執行、不升級 pip、只更新這次需要的元件。
+`/home/youbike/youbike-data-mvp`（擷取、4C）與 `/opt/youbike-api`（API）是兩份獨立的 checkout，可以暫時停在不同版本；
+API 的更新步驟見〈API-3〉的〈更新程式（API）〉。
+
+在 VM 的 SSH 視窗貼上（只改第 2 行 `T=` 後面的 SHA，換成 GitHub 上 main 最新的完整 40 碼 SHA，其餘照貼）：
 
 ```bash
-sudo -iu youbike
-cd youbike-data-mvp && git pull --ff-only
-.venv/bin/pip install --upgrade pip
-exit
+sudo -u youbike -H bash -euo pipefail -c '
+T=<目標 commit 的完整 40 碼 SHA>
+R=$HOME/youbike-data-mvp
+[[ $T =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: T 必須是完整 40 碼小寫 SHA"; exit 1; }
+[ -z "$(git -C "$R" status --porcelain --untracked-files=no)" ] || { echo "ERROR: $R 有未提交的修改"; exit 1; }
+OLD=$(git -C "$R" rev-parse HEAD)
+git -C "$R" fetch --quiet origin main
+O=$(git -C "$R" rev-parse origin/main)
+[ "$O" = "$T" ] || { echo "ERROR: origin/main 是 $O，不是目標 $T"; exit 1; }
+"$R/.venv/bin/pip" --disable-pip-version-check freeze > "$HOME/pip-freeze-before-$T.txt"
+git -C "$R" merge --ff-only --quiet "$T"
+"$R/.venv/bin/pip" --disable-pip-version-check install --quiet -r "$R/requirements.txt"
+"$R/.venv/bin/pip" --disable-pip-version-check freeze > "$HOME/pip-freeze-after-$T.txt"
+echo "套件差異（沒有輸出代表沒有變更）："
+diff "$HOME/pip-freeze-before-$T.txt" "$HOME/pip-freeze-after-$T.txt" || [ $? -eq 1 ]
+echo "UPDATE OK：$OLD → $(git -C "$R" rev-parse HEAD)（回滾：git -C $R reset --hard $OLD）"
+'
 ```
 
-`pip install --upgrade pip` 已是最新版時只會顯示 `Requirement already satisfied`，無害；requirements 有變更時，
-在 `exit` 前再執行 `.venv/bin/pip install -r requirements.txt`。
+- 預期最後一行是 `UPDATE OK：<舊版> → <新版>（回滾：…）`。任何 `ERROR:` 開頭的訊息代表沒有更新（檢查都在 `merge` 之前），版本不變。
+- `sudo -u youbike -H`：以 `youbike` 身分、`HOME` 設為 `/home/youbike` 執行，不開互動式 shell（舊版用的 `sudo -iu youbike` 會開互動 shell，貼上多行指令時容易出錯）。
+- 「套件差異」只列套件名稱與版本。擷取與 4C 不使用 `redis`，`478e480` 之後的版本會多裝 `redis==8.2.0`，不影響執行。
+- 更新期間 cron 照常執行；`collect.py` 每分鐘以 `flock` 執行一次，`merge` 只花不到 1 秒，最多讓一次擷取讀到新舊混合的檔案，下一分鐘恢復。
+- 回滾：執行最後一行印出的 `git -C … reset --hard <舊版>`（同樣以 `sudo -u youbike -H` 執行）。套件不需要回滾（多出來的套件不會被使用）。
+- 部署前後的 `pip freeze` 存在 `/home/youbike/pip-freeze-{before,after}-<SHA>.txt`（不含秘密），確認無誤後可刪除。
 
 `deploy/crontab.txt` 有變更時，需重新執行第 4 步的 `sudo crontab -u youbike ...`；
 logrotate、journald 設定有變更時，重新執行第 5 步。
@@ -645,7 +668,7 @@ gcloud compute firewall-rules update default-allow-ssh --no-disabled
 | uvicorn | `127.0.0.1:8000`、`--workers 1`、`--no-access-log`（查詢字串含使用者座標）、`--no-server-header`、`--limit-concurrency 32`（暫定，見驗收第 8 項） |
 | 記憶體 | `MemoryHigh=200M`、`MemoryMax=300M`、`MemorySwapMax=0`（API-3 收尾實測後確定，見〈API-3 收尾〉） |
 | 權限收斂 | `ProtectSystem=strict`、`ProtectHome=yes`、`NoNewPrivileges`、無 capability、只允許 Unix／IPv4／IPv6 socket 等（見 unit 檔） |
-| LINE 金鑰 | `EnvironmentFile=-/etc/youbike/api.env`（`-`＝檔案不存在也照常啟動）。**API-3 不建立此檔**；沒有金鑰時 `/line/webhook` 一律 503（fail closed）。存放方式於 LINE Bot 開工前決定 |
+| LINE 金鑰 | `EnvironmentFile=-/etc/youbike/api.env`（`-`＝檔案不存在也照常啟動）。API-3 當時不建立此檔；LINE Bot 起的內容、權限與更新方式見文末〈LINE Bot〉的〈`api.env`〉。缺少設定時 `/line/webhook` 一律 503（fail closed） |
 | 對外路由 | Caddy 白名單、精確比對、預設 404：`GET /health`、`GET /stations`、`GET /stations/nearby`、`GET /stations/{station_id}`（英數字、`_`、`-`，1～32 字）、`POST /line/webhook`（body ≤ 1 MB） |
 | 不對外 | `/ready`（只在 VM 本機檢查）、`/docs`、`/redoc`、`/openapi.json`，以及白名單以外的方法與路徑 |
 | `/healthz` | 保留，只接受 GET，由 Caddy 直接回應（只代表 Caddy 與 HTTPS 正常）；其他方法 404 |
@@ -1036,16 +1059,186 @@ systemctl show youbike-api -p MemoryCurrent -p MemorySwapCurrent
 
 ### 更新程式（API）
 
+**原則（2026-12-01 起，A3 實際使用的做法）**：鎖定完整 commit SHA、事前備份、`fast-forward` 合併、不升級 pip、
+比對套件差異、重新啟動後輪詢 `/health`、附回滾步驟。只更新 API；擷取與 4C 另見〈更新程式（擷取與 4C）〉。
+`api.env` 不在這個步驟修改（見〈LINE Bot〉的〈`api.env`〉）。
+
+#### U-1. 部署（會修改系統）
+
+在 VM 的 SSH 視窗貼上（只改第 2 行 `T=` 後面的 SHA，其餘照貼）：
+
 ```bash
-sudo git -C /opt/youbike-api pull --ff-only
-sudo /opt/youbike-api/.venv/bin/pip install --upgrade pip
-sudo /opt/youbike-api/.venv/bin/pip install -r /opt/youbike-api/requirements.txt
-sudo /opt/youbike-api/.venv/bin/python -m compileall -q /opt/youbike-api/src
-sudo systemctl restart youbike-api
+sudo bash -euo pipefail -c '
+T=<目標 commit 的完整 40 碼 SHA>
+A=/opt/youbike-api
+BK=/root/yb-deploy-backup/$(date +%Y%m%d-%H%M%S)
+step() { echo "== $*"; }
+perm_check() {
+  local bad
+  bad=$(find "$A" ! -type l \( ! -user root -o -perm /022 \) -print -quit)
+  [ -z "$bad" ] || { echo "ERROR: $A 內有非 root 擁有或他人可寫的檔案：$bad"; exit 1; }
+}
+step "1/7 前置檢查"
+[[ $T =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: T 必須是完整 40 碼小寫 SHA"; exit 1; }
+[ "$(stat -c "%a %U:%G" /etc/youbike/api.env)" = "600 root:root" ] || { echo "ERROR: api.env 權限不是 600 root:root"; exit 1; }
+OLD=$(git -C "$A" rev-parse HEAD)
+[ -z "$(git -C "$A" status --porcelain --untracked-files=no)" ] || { echo "ERROR: $A 有未提交的修改"; exit 1; }
+perm_check
+echo "目前版本 $OLD → 目標 $T"
+step "2/7 備份（$BK）"
+install -d -m 700 -o root -g root "$BK"
+( umask 077   # 只限備份檔；不可設在整支腳本，否則 pip、compileall 產生的檔案 youbike_api 讀不到
+  printf "%s\n" "$OLD" > "$BK/old-commit"
+  "$A/.venv/bin/pip" --disable-pip-version-check freeze > "$BK/pip-freeze-before.txt"
+  cp -p -- /etc/youbike/api.env "$BK/api.env" )
+step "3/7 取得並確認目標 commit"
+git -C "$A" fetch --quiet origin main
+R=$(git -C "$A" rev-parse origin/main)
+[ "$R" = "$T" ] || { echo "ERROR: origin/main 是 $R，不是目標 $T"; exit 1; }
+git -C "$A" merge --ff-only --quiet "$T"
+[ "$(git -C "$A" rev-parse HEAD)" = "$T" ] || { echo "ERROR: 更新後 HEAD 不是目標"; exit 1; }
+step "4/7 安裝相依套件（不升級 pip）"
+"$A/.venv/bin/pip" --disable-pip-version-check install --quiet -r "$A/requirements.txt"
+( umask 077; "$A/.venv/bin/pip" --disable-pip-version-check freeze > "$BK/pip-freeze-after.txt" )
+echo "套件差異（< 部署前、> 部署後；沒有輸出代表沒有變更）："
+diff "$BK/pip-freeze-before.txt" "$BK/pip-freeze-after.txt" || [ $? -eq 1 ]
+"$A/.venv/bin/python" -m compileall -q "$A/src"
+perm_check
+step "5/7 重新啟動"
+systemctl restart youbike-api
+step "6/7 等待 /health（每次最多 2 秒，總共最多 30 秒）"
+SECONDS=0; ok=0
+while [ "$SECONDS" -lt 30 ]; do
+  if curl -fs --connect-timeout 1 --max-time 2 -o /dev/null http://127.0.0.1:8000/health; then ok=1; break; fi
+  sleep 1
+done
+[ "$ok" = 1 ] || { echo "ERROR: 30 秒內 /health 沒有回 200，請依〈回滾〉處理"; exit 1; }
+echo "/health 第 ${SECONDS} 秒回應"
+step "7/7 完成"
+echo "DEPLOY OK：$OLD → $T；備份 $BK"
+'
 ```
 
-`/opt/youbike-api` 與 `/home/youbike/youbike-data-mvp` 是兩份 checkout，各自更新；`deploy/` 的設定檔以其中任一份安裝皆可，
-本節一律從 `/opt/youbike-api` 安裝。unit 檔有變更時需重新 `install`＋`daemon-reload`＋`restart`；
+- 每一步失敗都會立刻停止（`bash -euo pipefail`），並印出 `ERROR:`。第 1～3 步失敗時程式沒有被修改；
+  第 4 步之後失敗，依 U-3 回滾。
+- 預期：最後一行 `DEPLOY OK：<舊版> → <新版>；備份 /root/yb-deploy-backup/<時間>`。記下備份目錄名稱，回滾時要用。
+- 第 1 步的檔案權限檢查：`find … ! -type l \( ! -user root -o -perm /022 \) -print -quit`。括號不可省略：
+  沒有括號時 `-print` 只套用在 `-perm /022` 那一側，非 root 擁有的檔案會符合條件卻不會被印出，檢查永遠通過。
+  `! -type l` 排除 venv 內的符號連結（權限固定顯示 777）。
+- 「套件差異」沒有輸出代表沒有變更；有差異時確認只有這次預期的套件。
+- 備份目錄 700、裡面的檔案 600（含 `api.env` 的副本）。只有寫備份的子 shell 設 `umask 077`：
+  不可設在整支腳本，否則 `pip`、`compileall` 新產生的檔案 `youbike_api` 讀不到。
+- `/health` 輪詢：uvicorn 實測第 5 秒前後可回應；每次最多等 2 秒、總共最多 30 秒。
+
+#### U-2. 部署後驗收（唯讀）
+
+只改第 2 行 `T=`（與 U-1 相同的 SHA）：
+
+```bash
+sudo bash -uo pipefail -c '
+T=<剛部署的完整 40 碼 SHA>
+pass=0; fail=0; err=0
+ok()   { pass=$((pass+1)); echo "PASS  $1"; }
+bad()  { fail=$((fail+1)); echo "FAIL  $1"; }
+oops() { err=$((err+1));  echo "ERROR $1"; }
+check_eq() {   # check_eq 名稱 實際值 預期值（實際值為 ERROR 時記為 ERROR）
+  if [ "$2" = ERROR ] || [ -z "$2" ]; then oops "$1：無法取得"; elif [ "$2" = "$3" ]; then ok "$1＝$3"; else bad "$1：$2（預期 $3）"; fi
+}
+http_code() {   # 連線失敗時 curl 會先印 000 再回非 0：一律改成 ERROR
+  local c
+  c=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 1 --max-time 3 "$@") || c=ERROR
+  [[ $c =~ ^[1-5][0-9][0-9]$ ]] || c=ERROR
+  printf "%s" "$c"
+}
+H=$(git -C /opt/youbike-api rev-parse HEAD 2>/dev/null || echo ERROR)
+check_eq "版本" "$H" "$T"
+check_eq "服務狀態" "$(systemctl is-active youbike-api 2>/dev/null || true)" active
+N=$(systemctl show -p NRestarts --value youbike-api 2>/dev/null || echo ERROR)
+[[ $N =~ ^[0-9]+$ ]] || N=ERROR
+check_eq "自動重啟次數" "$N" 0
+check_eq "/health" "$(http_code http://127.0.0.1:8000/health)" 200
+check_eq "/ready" "$(http_code http://127.0.0.1:8000/ready)" 200
+check_eq "未簽章 webhook（400＝金鑰與 Redis 設定已載入；503＝缺設定）" \
+  "$(http_code -X POST -H "Content-Type: application/json" -H "X-Line-Signature: invalid" --data "{}" http://127.0.0.1:8000/line/webhook)" 400
+# 本次啟動以來的日誌（只計數，不印出內容）
+INV=$(systemctl show -p InvocationID --value youbike-api 2>/dev/null || true)
+J=""
+if [[ $INV =~ ^[0-9a-f]{32}$ ]] && J=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$INV" 2>/dev/null) && [ -n "$J" ]; then
+  for pat in "Traceback" "^(ERROR|CRITICAL)[: ]" "將一律回 503"; do
+    c=$(printf "%s\n" "$J" | grep -cE -- "$pat"); rc=$?
+    if [ "$rc" -le 1 ] && [[ $c =~ ^[0-9]+$ ]]; then check_eq "日誌中「$pat」行數" "$c" 0; else oops "日誌比對 $pat"; fi
+  done
+  # 秘密值不在日誌：樣本來自 api.env 的值與 Redis 密碼檔，只放在 600 暫存檔，不進命令列
+  P=$(umask 077; mktemp)
+  if { cut -d= -f2- /etc/youbike/api.env; cat /etc/youbike/redis-api.pass /etc/youbike/redis-admin.pass; } 2>/dev/null | grep -v "^$" > "$P" \
+     && [ "$(wc -l < "$P")" -ge 6 ]; then
+    c=$(printf "%s\n" "$J" | grep -cF -f "$P"); rc=$?
+    if [ "$rc" -le 1 ] && [[ $c =~ ^[0-9]+$ ]]; then check_eq "日誌中出現秘密值的行數（樣本 $(wc -l < "$P") 筆）" "$c" 0; else oops "秘密值比對"; fi
+  else
+    oops "秘密值樣本不足（預期至少 6 筆：api.env 4 個值＋2 個 Redis 密碼）"
+  fi
+  rm -f -- "$P"
+else
+  oops "讀不到本次啟動的日誌（InvocationID=${INV:-空}）"
+fi
+echo "PASS $pass／FAIL $fail／ERROR $err"
+[ "$fail" -eq 0 ] && [ "$err" -eq 0 ]
+'
+```
+
+- 結果分 PASS／FAIL／ERROR，最後一行是統計；FAIL 或 ERROR 不為 0 時結束代碼非 0。ERROR 代表檢查本身沒有做成（例如讀不到日誌），**不可視為通過**。
+- 只輸出項目名稱、狀態碼與行數，不印出任何日誌內容或秘密值（輸出可以直接貼給 AI）。
+- 「未簽章 webhook」回 400 代表 LINE 金鑰、HMAC 金鑰、Redis 設定都已載入（先檢查設定、再檢查簽章）；
+  **不代表已連上 Redis**（建立用戶端時不連線）。是否連得上以手機實測確認（傳「說明」應有回覆）。
+- 秘密值比對：樣本取自 `api.env` 的值與兩個 Redis 密碼檔，寫進 600 的暫存檔後以 `grep -F -f` 比對，不放進命令列，比對完立即刪除；空白行會先濾掉（空的 pattern 會比對到每一行，造成誤判）。
+
+#### U-3. 回滾這次更新
+
+只在 U-1 之後確認有問題時執行。只改第 2 行 `BK=` 後面的備份目錄名稱（U-1 最後一行印出的那個）：
+
+```bash
+sudo bash -euo pipefail -c '
+BK=/root/yb-deploy-backup/<部署時印出的備份目錄名稱>
+A=/opt/youbike-api
+OLD=$(< "$BK/old-commit")
+[[ $OLD =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: old-commit 內容不是完整 SHA"; exit 1; }
+echo "== 1/4 程式回到 $OLD"
+git -C "$A" reset --hard --quiet "$OLD"
+echo "== 2/4 套件回到部署前"
+if diff -q "$BK/pip-freeze-before.txt" "$BK/pip-freeze-after.txt" >/dev/null; then
+  echo "部署時沒有套件變更"
+else
+  "$A/.venv/bin/pip" --disable-pip-version-check install --quiet -r "$BK/pip-freeze-before.txt"
+  ADDED=$(comm -13 <(cut -d= -f1 "$BK/pip-freeze-before.txt" | sort) <(cut -d= -f1 "$BK/pip-freeze-after.txt" | sort))
+  if [ -n "$ADDED" ]; then
+    echo "移除部署時新增的套件：$(echo $ADDED)"
+    # shellcheck disable=SC2086
+    "$A/.venv/bin/pip" --disable-pip-version-check uninstall --quiet -y $ADDED
+  fi
+  ( umask 077; "$A/.venv/bin/pip" --disable-pip-version-check freeze > "$BK/pip-freeze-rollback.txt" )
+  diff -q "$BK/pip-freeze-before.txt" "$BK/pip-freeze-rollback.txt" >/dev/null || { echo "ERROR: 套件仍與部署前不同，請比對 $BK/pip-freeze-*.txt"; exit 1; }
+fi
+"$A/.venv/bin/python" -m compileall -q "$A/src"
+cmp -s /etc/youbike/api.env "$BK/api.env" || echo "注意：api.env 與部署前不同（部署腳本不改 api.env）。需要還原時依〈api.env〉的復原步驟"
+echo "== 3/4 重新啟動"
+systemctl restart youbike-api
+echo "== 4/4 等待 /health"
+SECONDS=0; ok=0
+while [ "$SECONDS" -lt 30 ]; do
+  if curl -fs --connect-timeout 1 --max-time 2 -o /dev/null http://127.0.0.1:8000/health; then ok=1; break; fi
+  sleep 1
+done
+[ "$ok" = 1 ] || { echo "ERROR: 30 秒內 /health 沒有回 200"; exit 1; }
+echo "ROLLBACK OK：目前 $(git -C "$A" rev-parse HEAD)（/health 第 ${SECONDS} 秒回應）"
+'
+```
+
+- 程式回到部署前的 commit；套件以部署前的 `pip freeze` 重新安裝，並移除部署時新增的套件，最後比對套件清單與部署前相同。
+- `api.env` 不自動還原（部署不改它）；與備份不同時只印出提醒。
+- 預期最後一行 `ROLLBACK OK：目前 <舊版>`。
+- 備份目錄保留到下一次封板後再刪：`sudo rm -r -- /root/yb-deploy-backup/<時間>`。
+
+unit 檔有變更時需重新 `install`＋`daemon-reload`＋`restart`；
 Caddyfile 有變更時照 A-7（先 validate repo 內的檔案，再覆蓋、validate、reload）。
 
 ### 回滾
@@ -1079,3 +1272,427 @@ sudo userdel youbike_api
 - `youbike_api` 可以建立暫存資料表（PostgreSQL 預設開放 `TEMP` 給所有角色；`api-db-role-check.sql` 的 `info:database_temp`）。
   暫存表只在該連線內存在，不影響正式資料；收回需改 PUBLIC 權限，會波及其他角色，不修改。
 - 之後新增的資料表（migration `002` 起）不會自動授權；API 需要時在對應的 patch 加 `GRANT`。
+
+---
+
+## LINE Bot：`api.env`、Redis、事件日誌（LINE-2b～B1a）
+
+依《設定版 v1.4》8.5、LINE-2 設計（`claude/youbike-notes-2026-11-29-line2-design.md`）與 2026-12-01 的實際部署（交接 v3.1 第二節）。
+**本節所有步驟都不把秘密值放進命令列參數、不印到螢幕、不寫進日誌**：
+值只經由檔案、`read -s`（不回顯的輸入）或 bash 變數與內建指令（`printf`、`$(< 檔案)`）傳遞；
+`sudo bash -c '…'` 的腳本文字會記進 sudo 日誌，所以腳本裡只放檔案路徑與變數名稱，不放任何真實值。
+
+### `api.env`
+
+#### 變數一覽
+
+API 服務（`youbike-api.service`）實際讀取的環境變數。依 `src/` 的 `os.environ`／`environ.get` 與 unit 檔盤點（2026-12-01，`3f3ebeb`）：
+
+| 變數 | 設定位置 | 必填 | 格式 | 缺少或格式錯誤時 |
+|---|---|---|---|---|
+| `YOUBIKE_DATABASE_URL` | unit 檔 `Environment=`（**不放 `api.env`**） | 是 | `postgresql:///youbike`（Unix socket＋peer 驗證，沒有密碼） | `create_production_app()` 丟 `MissingConfigError`，API 不會啟動 |
+| `LINE_CHANNEL_SECRET` | `api.env` | LINE Bot 需要 | LINE Developers 後台 Basic settings 的 Channel secret | 啟動時一筆 WARNING；`/line/webhook` 一律 503（不讀 body、不驗簽章）。REST API 照常 |
+| `LINE_CHANNEL_ACCESS_TOKEN` | `api.env` | LINE Bot 需要 | Messaging API 的 Channel access token（long-lived） | 同上（兩把金鑰缺一個就 503） |
+| `YOUBIKE_USER_HMAC_KEY` | `api.env` | LINE Bot 需要 | 十六進位、偶數長度、至少 64 字元（32 bytes） | 啟動時一筆 WARNING（不印金鑰）；`/line/webhook` 一律 503 |
+| `YOUBIKE_REDIS_URL` | `api.env` | LINE Bot 需要 | `unix://ybapi:<redis-api.pass 的內容>@/run/redis/redis-server.sock?db=0`；只接受 `unix://`，query 只允許 `db` | 未設定或格式錯誤：啟動時一筆 WARNING（不印連線字串），`/line/webhook` 一律 503，檢查在簽章之前。設定正確但 Redis 停止：訊息事件 fail-closed，回「系統暫時無法處理」、不查詢 |
+| `PYTHONUNBUFFERED`、`PYTHONDONTWRITEBYTECODE` | unit 檔 | — | `1` | 不是秘密；不放 `api.env` |
+
+- `YOUBIKE_DATA_DIR` 只有擷取（`collect.py`、`check_health.py`）使用，寫在 `crontab.txt`，與 API 無關。
+- **`YOUBIKE_DATABASE_URL` 不可放進 `api.env`**：systemd 的 `EnvironmentFile=` 會覆蓋 `Environment=` 的同名設定，
+  放了會蓋掉 unit 檔的 peer 驗證設定。下方的更新腳本會拒絕這個變數。
+- 只有 `YOUBIKE_DATABASE_URL` 缺少會讓 API 起不來；其餘缺少時只關閉 LINE webhook（fail closed），REST API 照常。
+- 日誌用的使用者代碼（`user=<16 碼>`）由 `LINE_CHANNEL_SECRET` 衍生，與 `YOUBIKE_USER_HMAC_KEY` 無關；換 channel secret 只會讓日誌代碼改變。
+
+#### 檔案規則
+
+- `/etc/youbike/api.env`：**600 root:root**。systemd 以 root 讀取後再切換成 `youbike_api` 執行，服務本身不需要讀這個檔案。
+  值會出現在服務程序的環境變數中（`/proc/<pid>/environ`，只有 root 與 `youbike_api` 本身可讀）。
+- 格式：每行 `變數=值`，不加引號、不加 `export`。值只用英數字與 `+/=._:@?~-`（下方腳本會檢查），避免 systemd 對引號、`$`、反斜線、空白的特殊解析。
+- 暫存檔與備份檔放在同一個目錄（`/etc/youbike/`），權限一律 600 root:root：
+  同目錄代表同一個檔案系統，`mv` 是原子替換（服務讀到的不是舊檔就是新檔，不會讀到寫一半的檔案）。
+- 備份檔 `api.env.bak-<時間>-XXXX` 含所有秘密值，確認新設定正常後刪除：`sudo rm -- /etc/youbike/api.env.bak-<時間>-XXXX`（先 `sudo ls -l /etc/youbike/` 看檔名，只列檔名不看內容）。
+- 不要用 `sudo nano`／`vi` 直接編輯（VM 也沒有安裝編輯器）、不要用 `echo 值 >> api.env`（值會進 shell history 與 sudo 日誌）、不要 `cat` 這個檔案。
+
+#### 第一次建立空檔案
+
+```bash
+sudo bash -euo pipefail -c '
+[ -d /etc/youbike ] || install -d -m 700 -o root -g root /etc/youbike
+[ -e /etc/youbike/api.env ] || install -m 600 -o root -g root /dev/null /etc/youbike/api.env
+stat -c "%a %U:%G %n" /etc/youbike /etc/youbike/api.env
+'
+```
+
+預期 `api.env` 一行顯示 `600 root:root`（目錄若是更早建立的，權限照原樣顯示即可）。
+
+#### 新增或更新一個變數（原子更新）
+
+只改前兩行：`KEY=` 填變數名稱；`MODE=` 填下列其中一種，其餘照貼。
+
+| MODE | 用途 | 值從哪裡來 |
+|---|---|---|
+| `prompt` | LINE 兩把金鑰；VM 重建時還原 HMAC 金鑰 | 執行後出現「輸入 … 的值（不會顯示）」，貼上值再按 Enter。畫面不顯示、不進 shell history |
+| `redis` | `YOUBIKE_REDIS_URL` | 由 `/etc/youbike/redis-api.pass` 組出連線字串（R-3 產生的密碼檔） |
+| `new-hmac` | **只用於第一次**建立 `YOUBIKE_USER_HMAC_KEY` | VM 內以 `secrets.token_hex(32)` 產生；檔案裡已經有這個變數時拒絕執行 |
+
+```bash
+sudo bash -euo pipefail -c '
+KEY=<變數名稱>        # 例如 LINE_CHANNEL_SECRET
+MODE=<prompt>         # prompt｜redis｜new-hmac（見下方說明）
+F=/etc/youbike/api.env
+umask 077
+[[ $KEY =~ ^[A-Z][A-Z0-9_]*$ ]] || { echo "ERROR: KEY 格式不對"; exit 1; }
+[ "$KEY" != YOUBIKE_DATABASE_URL ] || { echo "ERROR: 資料庫連線寫在 unit 檔，不放 api.env"; exit 1; }
+[ "$(stat -c "%a %U:%G %F" -- "$F")" = "600 root:root regular file" ] || { echo "ERROR: $F 不是 600 root:root 的一般檔案"; exit 1; }
+N=$(grep -c -- "^${KEY}=" "$F" || [ $? -eq 1 ])
+case "$MODE" in
+  prompt)
+    IFS= read -rs -p "輸入 $KEY 的值（不會顯示，按 Enter 結束）：" V; echo ;;
+  redis)
+    [ "$KEY" = YOUBIKE_REDIS_URL ] || { echo "ERROR: MODE=redis 只用於 YOUBIKE_REDIS_URL"; exit 1; }
+    P=$(< /etc/youbike/redis-api.pass)
+    [[ $P =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: redis-api.pass 格式不對"; exit 1; }
+    V="unix://ybapi:${P}@/run/redis/redis-server.sock?db=0" ;;
+  new-hmac)
+    [ "$KEY" = YOUBIKE_USER_HMAC_KEY ] || { echo "ERROR: MODE=new-hmac 只用於 YOUBIKE_USER_HMAC_KEY"; exit 1; }
+    [ "$N" = 0 ] || { echo "ERROR: 已有 HMAC 金鑰，不可重新產生（見〈HMAC 金鑰的備份與還原〉）"; exit 1; }
+    V=$(python3 -c "import secrets; print(secrets.token_hex(32))") ;;
+  *) echo "ERROR: MODE 只能是 prompt、redis、new-hmac"; exit 1 ;;
+esac
+[ -n "$V" ] || { echo "ERROR: 值是空的"; exit 1; }
+[[ $V =~ ^[A-Za-z0-9+/=._:@?~-]+$ ]] || { echo "ERROR: 值含有不支援的字元（空白、引號、\$、反斜線等）"; exit 1; }
+if [ "$KEY" = YOUBIKE_USER_HMAC_KEY ]; then
+  [[ $V =~ ^([0-9a-fA-F]{2}){32,}$ ]] || { echo "ERROR: HMAC 金鑰須為偶數長度、至少 64 個十六進位字元"; exit 1; }
+fi
+B=$(mktemp -- "$F.bak-$(date +%Y%m%d-%H%M%S)-XXXX")   # 不重複的檔名；同一秒內多次更新也不會覆蓋
+cp -p -- "$F" "$B"
+T=$(mktemp -- "$F.tmp.XXXXXX")
+trap "rm -f -- \"\$T\"" EXIT
+{ grep -v -- "^${KEY}=" "$F" || [ $? -eq 1 ]; } > "$T"
+printf "%s=%s\n" "$KEY" "$V" >> "$T"
+[ "$(grep -c -- "^${KEY}=" "$T")" = 1 ] || { echo "ERROR: 暫存檔中 $KEY 不是剛好一行"; exit 1; }
+chown root:root -- "$T"; chmod 600 -- "$T"
+mv -f -- "$T" "$F"
+echo "OK: $KEY 已更新（原本 $N 行 → 1 行）；備份 $B"
+stat -c "%a %U:%G %n" -- "$F" "$B"
+'
+```
+
+- 預期：`OK: <變數> 已更新（原本 N 行 → 1 行）；備份 …`，接著兩行都是 `600 root:root`。只印變數名稱，不印值。
+- 腳本先備份、在同目錄寫暫存檔、確認該變數剛好一行，才以 `mv` 原子替換；中途任何一步失敗，暫存檔會被刪除、原檔不變。
+- 修改後要重新啟動服務才會生效，接著跑〈更新程式（API）〉的 U-2 驗收（`T=` 填目前的版本：`sudo git -C /opt/youbike-api rev-parse HEAD`）：
+
+  ```bash
+  sudo systemctl restart youbike-api
+  ```
+
+**更新失敗或新設定有問題時的復原**（只改備份檔名，用 `sudo ls -l /etc/youbike/` 查）：
+
+```bash
+sudo install -m 600 -o root -g root /etc/youbike/api.env.bak-<時間>-XXXX /etc/youbike/api.env
+sudo systemctl restart youbike-api
+```
+
+`install -m 600 -o root -g root` 以複製方式還原並強制設定權限；備份檔本身保留，確認恢復正常後再刪。
+
+#### HMAC 金鑰的備份與還原
+
+`YOUBIKE_USER_HMAC_KEY` 決定資料庫裡每位使用者的代碼（`user_hash`，用於事件紀錄、每日額度與限流）。
+**VM 重建或搬移時必須還原同一把金鑰，不可重新產生**：換金鑰後同一位使用者會得到不同代碼，
+當天的額度與限流計數等於歸零、舊事件紀錄無法再對應到同一人（冪等不受影響，因為它以 webhookEventId 判斷）。
+LINE 兩把金鑰可以隨時從 LINE 後台重新取得；Redis 密碼可以重新產生（見 R-9），只有 HMAC 金鑰必須備份。
+
+備份（建立金鑰後做一次）：
+
+1. 在 VM 把這一行存成只有自己可讀的檔案（不經過螢幕；`umask 077` 讓新檔是 600）：
+
+   ```bash
+   (umask 077; sudo grep -- "^YOUBIKE_USER_HMAC_KEY=" /etc/youbike/api.env > ~/yb-hmac.backup)
+   wc -c ~/yb-hmac.backup
+   ```
+
+   預期約 `87 /home/<帳號>/yb-hmac.backup`（變數名稱 21 字元＋`=`＋64 字元＋換行）。
+
+2. 在 Cloud Shell 下載（只改 `<帳號>`）：`gcloud compute scp --tunnel-through-iap --zone us-west1-b youbike-vm:/home/<帳號>/yb-hmac.backup .`，
+   再用 Cloud Shell 的「下載檔案」存到本機，**匯入密碼管理器後刪除本機與 Cloud Shell 的檔案**。不要貼進聊天、文件或 AI。
+3. 刪除 VM 上的暫存檔：`shred -u ~/yb-hmac.backup`（Cloud Shell 上同樣執行 `shred -u yb-hmac.backup`）。
+
+還原（新 VM）：先照〈第一次建立空檔案〉，再用上方的更新腳本，`KEY=YOUBIKE_USER_HMAC_KEY`、`MODE=prompt`，
+提示出現時從密碼管理器貼上 `=` 後面的 64 個字元。
+
+### Redis（LINE-2c 限流）
+
+#### 設計
+
+| 項目 | 設定 |
+|---|---|
+| 套件 | Ubuntu 24.04 `redis-server`（2026-12-01 安裝 `5:7.0.15-1ubuntu0.24.04.5`，來自 `noble-security`） |
+| 設定方式 | `/etc/redis/youbike.conf`（640 root:redis），以 `include` 接在 `/etc/redis/redis.conf` **最後一行**（後面的設定會覆蓋前面的）；原檔備份 `redis.conf.orig` |
+| 網路 | `port 0`、`tls-port 0`（不聽任何 TCP）；只有 Unix socket `/run/redis/redis-server.sock`，`unixsocketperm 770`（redis:redis） |
+| 持久化 | `save ""`、`appendonly no`：只放 120 秒就過期的限流計數，重啟後歸零是預期行為 |
+| 記憶體 | `maxmemory 16mb`、`noeviction`（寫滿時回錯誤 → 限流 fail-closed，不會默默丟掉計數）；systemd `MemoryMax=64M`、`MemorySwapMax=0` |
+| ACL | `default` 停用。`ybapi`（API 使用）：只能對 `yb:rl:*` 執行 `INCRBY`、`EXPIRE`、`MULTI`、`EXEC`、`PING`（redis-py 的 `incr()` 送出的是 `INCRBY`，只允許 `INCR` 會讓限流全部失敗）。`ybadmin`（檢查與整合測試用）：唯讀指令＋`EXPIRE`＋`CONFIG GET`＋`ACL DRYRUN/LIST/WHOAMI` |
+| 密碼 | `/etc/youbike/redis-api.pass`、`redis-admin.pass`（600 root:root，64 碼十六進位）；設定檔只放 SHA-256 雜湊（`#<雜湊>`），不放明碼 |
+| 程序重啟 | `Restart=always`、`RestartSec=3`；Redis 停止期間 LINE 訊息事件 fail-closed，Redis 恢復後**不需要重啟 API** |
+| 權限 | `youbike_api` 加入 `redis` 群組（才能開 770 的 socket）；其他使用者連 socket 會 `Permission denied` |
+
+#### 安裝步驟
+
+R-1～R-8 依序執行。R-3、R-4 以 root 執行並以檔案傳遞密碼。
+
+**R-1. 安裝後立刻停止**（安裝時套件會以預設設定啟動，只聽 `127.0.0.1:6379`、沒有密碼；先停掉，改完設定才啟動）：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y redis-server
+sudo systemctl stop redis-server
+dpkg-query -W -f='${Version}\n' redis-server
+```
+
+預期版本為 `5:7.0.15-1ubuntu0.24.04.5` 或之後的安全更新版。
+
+**R-2. 備份原始設定檔**（已經有備份時不覆蓋）：
+
+```bash
+sudo bash -euo pipefail -c '[ -e /etc/redis/redis.conf.orig ] || cp -p /etc/redis/redis.conf /etc/redis/redis.conf.orig; ls -l /etc/redis/'
+```
+
+**R-3. 產生兩組密碼**（已經存在的不覆蓋；密碼只寫進檔案）：
+
+```bash
+sudo bash -euo pipefail -c '
+D=/etc/youbike
+umask 077
+[ -d "$D" ] || install -d -m 700 -o root -g root "$D"
+for name in redis-api redis-admin; do
+  f="$D/$name.pass"
+  if [ -e "$f" ]; then echo "已存在，不覆蓋：$f"; continue; fi
+  python3 -c "import secrets; print(secrets.token_hex(32))" > "$f"
+  chown root:root "$f"; chmod 600 "$f"
+  echo "已建立：$f"
+done
+stat -c "%a %U:%G %n" "$D"/redis-*.pass
+'
+```
+
+預期兩行 `600 root:root …/redis-admin.pass`、`…/redis-api.pass`。
+
+**R-4. 寫入 `youbike.conf` 並接到 `redis.conf` 最後一行**（可重複執行；include 不會重複加）：
+
+```bash
+sudo bash -euo pipefail -c '
+D=/etc/youbike
+C=/etc/redis/youbike.conf
+hash_of() {
+  local p
+  p=$(< "$1")
+  [[ $p =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: $1 格式不對" >&2; return 1; }
+  printf "%s" "$p" | sha256sum | cut -d" " -f1
+}
+H_API=$(hash_of "$D/redis-api.pass")
+H_ADMIN=$(hash_of "$D/redis-admin.pass")
+[[ $H_API =~ ^[0-9a-f]{64}$ && $H_ADMIN =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: 雜湊計算失敗"; exit 1; }
+T=$(mktemp -- "$C.tmp.XXXXXX")
+trap "rm -f -- \"\$T\"" EXIT
+cat > "$T" <<EOF
+# YouBike（LINE-2c 限流）：只用 Unix socket、不持久化、ACL 最小權限。由 deploy/README.md〈Redis〉產生。
+port 0
+tls-port 0
+unixsocket /run/redis/redis-server.sock
+unixsocketperm 770
+save ""
+appendonly no
+maxmemory 16mb
+maxmemory-policy noeviction
+user default reset
+user ybapi reset on #$H_API resetchannels ~yb:rl:* -@all +incrby +expire +multi +exec +ping
+user ybadmin reset on #$H_ADMIN resetchannels ~* -@all +ping +info +get +ttl +expire +config|get +acl|dryrun +acl|list +acl|whoami
+EOF
+chown root:redis -- "$T"; chmod 640 -- "$T"
+mv -f -- "$T" "$C"
+grep -qxF "include $C" /etc/redis/redis.conf || printf "\ninclude %s\n" "$C" >> /etc/redis/redis.conf
+[ "$(tail -n 1 /etc/redis/redis.conf)" = "include $C" ] || { echo "ERROR: include 不是 redis.conf 的最後一行（後面的設定會蓋掉 youbike.conf）"; exit 1; }
+stat -c "%a %U:%G %n" "$C"
+echo "OK：$C 已寫入（只含密碼的 SHA-256）"
+'
+```
+
+預期 `640 root:redis /etc/redis/youbike.conf` 與 `OK：…`。設定檔內的 `#<雜湊>` 是 `printf "%s" 密碼 | sha256sum` 的結果，密碼經由管線傳給 `sha256sum`，不出現在命令列。
+
+**R-5. systemd 限制與自動重啟**：
+
+```bash
+sudo bash -euo pipefail -c '
+install -d -m 755 -o root -g root /etc/systemd/system/redis-server.service.d
+printf "[Service]\nMemoryMax=64M\nMemorySwapMax=0\nRestart=always\nRestartSec=3\n" > /etc/systemd/system/redis-server.service.d/youbike.conf
+chmod 644 /etc/systemd/system/redis-server.service.d/youbike.conf
+systemctl daemon-reload
+systemctl show -p MemoryMax -p MemorySwapMax -p Restart -p RestartUSec redis-server
+'
+```
+
+預期 `MemoryMax=67108864`、`MemorySwapMax=0`、`Restart=always`、`RestartUSec=3s`。
+
+**R-6. 讓 API 使用者能開 socket**：
+
+```bash
+sudo usermod -aG redis youbike_api
+id -nG youbike_api
+```
+
+預期輸出包含 `redis`。執行中的 API 程序要重新啟動後才會帶上新群組（A3 部署時一併重啟）。
+
+**R-7. 啟動與基本檢查**：
+
+```bash
+sudo systemctl enable --now redis-server
+systemctl is-active redis-server
+sudo bash -euo pipefail -c 'L=$(ss -ltnpH); echo "TCP 監聽總數 $(printf "%s\n" "$L" | grep -c .)；其中 redis $(printf "%s\n" "$L" | grep -c redis || true)"'
+sudo stat -c '%a %U:%G' /run/redis/redis-server.sock
+```
+
+預期依序為 `active`、`TCP 監聽總數 N；其中 redis 0`（N 至少 3：sshd、Caddy 的 80／443；總數是 0 代表 `ss` 沒讀到資料，不能當成通過）、`770 redis:redis`。
+`ss` 失敗時整段以錯誤結束，不會印出 0。
+
+**R-8. 設定檢視（人工比對）**：
+
+```bash
+sudo bash -euo pipefail -c '
+set -f   # 避免 KEYS * 的 * 被展開成檔名
+export REDISCLI_AUTH="$(< /etc/youbike/redis-admin.pass)"
+r() { redis-cli --no-auth-warning --user ybadmin -s /run/redis/redis-server.sock "$@"; }
+for k in port tls-port unixsocketperm maxmemory maxmemory-policy save appendonly; do
+  printf "%-17s %s\n" "$k" "$(r CONFIG GET "$k" | tail -n 1)"
+done
+r ACL LIST | cut -d" " -f1-3
+for c in "INCRBY yb:rl:x 1" "EXPIRE yb:rl:x 60" "GET yb:rl:x" "SET yb:rl:x 1" "DEL yb:rl:x" "KEYS *" "FLUSHALL" "CONFIG SET maxmemory 0" "INCRBY other:x 1"; do
+  printf "ybapi %-24s → %s\n" "$c" "$(r ACL DRYRUN ybapi $c)"
+done
+'
+```
+
+預期：`port 0`、`tls-port 0`、`unixsocketperm 770`、`maxmemory 16777216`、`maxmemory-policy noeviction`、`save` 空白、`appendonly no`；
+`user default off`、`user ybadmin on`、`user ybapi on`（只顯示前 3 欄，不顯示雜湊）；
+`ybapi` 只有 `INCRBY yb:rl:x 1`、`EXPIRE yb:rl:x 60` 是 `OK`，其餘都是 `no permissions`（`INCRBY other:x 1` 是不能存取該 key）。
+`set -f` 讓 `KEYS *` 的 `*` 不會被 shell 展開成目前目錄的檔名。
+
+**R-9（選做，改過 Redis 設定或升級套件後建議做）. 以 `youbike_api` 身分跑真實 Redis 整合測試**（只改 `T=`，填 `/opt/youbike-api` 目前的版本）：
+
+```bash
+sudo bash -euo pipefail -c '
+T=<目前部署的完整 40 碼 SHA>
+[[ $T =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: T 必須是完整 40 碼小寫 SHA"; exit 1; }
+W=$(mktemp -d /tmp/yb-redis-itest.XXXXXX)
+trap "rm -rf -- \"\$W\"" EXIT
+git clone --quiet https://github.com/spurs0929/youbike-data-mvp.git "$W/repo"
+git -C "$W/repo" checkout --quiet "$T"
+python3 -m venv "$W/venv"
+"$W/venv/bin/pip" --disable-pip-version-check install --quiet "redis==8.2.0" pytest
+chmod -R a+rX "$W"
+S=/run/redis/redis-server.sock
+API="unix://ybapi:$(< /etc/youbike/redis-api.pass)@$S?db=0"
+ADMIN="unix://ybadmin:$(< /etc/youbike/redis-admin.pass)@$S?db=0"
+cd "$W/repo"
+YOUBIKE_TEST_REDIS_URL="$API" YOUBIKE_TEST_REDIS_ADMIN_URL="$ADMIN" \
+  runuser -u youbike_api --preserve-environment -- "$W/venv/bin/python" -m pytest -q -p no:cacheprovider --noconftest tests/test_rate_limiter_redis.py
+'
+```
+
+- 預期 `28 passed`。暫存目錄（clone、venv）在結束時自動刪除；不動 `/opt/youbike-api`。
+- 密碼以環境變數傳給 pytest（`--preserve-environment`），不出現在命令列。
+- `--noconftest`：B1a 起的 `tests/conftest.py` 會 import `app_main`（需要 FastAPI 等完整套件）；這個測試只需要 `redis`、`pytest`，不載入 conftest。
+- 這個測試不執行 `FLUSHDB`、`FLUSHALL`；破壞性指令一律以 `ACL DRYRUN` 檢查。
+
+**R-10. 接上 API**：用〈`api.env`〉的更新腳本，`KEY=YOUBIKE_REDIS_URL`、`MODE=redis`，再 `sudo systemctl restart youbike-api` 並跑 U-2 驗收。
+
+#### 更換 Redis 密碼
+
+依序：刪除舊的 `.pass` 檔（`sudo rm -- /etc/youbike/redis-api.pass`）→ R-3（產生新檔）→ R-4（更新雜湊）→
+`sudo systemctl restart redis-server` → 〈`api.env`〉更新 `YOUBIKE_REDIS_URL`（`MODE=redis`）→ `sudo systemctl restart youbike-api` → U-2。
+Redis 重啟到 API 重啟之間，LINE 訊息事件會 fail-closed（回「系統暫時無法處理」）。
+
+#### 回滾（移除 Redis）
+
+```bash
+sudo systemctl disable --now redis-server
+sudo cp -p /etc/redis/redis.conf.orig /etc/redis/redis.conf
+sudo rm -- /etc/redis/youbike.conf /etc/systemd/system/redis-server.service.d/youbike.conf
+sudo systemctl daemon-reload
+sudo gpasswd -d youbike_api redis
+```
+
+接著用〈`api.env`〉的方式移除 `YOUBIKE_REDIS_URL`（或還原 Redis 之前的備份）並重新啟動 API：之後 `/line/webhook` 一律 503，REST API 照常。
+`cp -p` 連同原檔的擁有者與權限一起還原（R-2 備份時也用 `cp -p`）。
+`/etc/youbike/redis-*.pass` 視需要以 `sudo shred -u` 刪除。
+
+### 事件日誌（B1a）
+
+#### 格式
+
+每個 LINE 事件在 journal 剛好一行（`journalctl -u youbike-api`）：
+
+```
+INFO line_webhook: LINE event outcome=<結果> reply=<sent|failed|none> type=<事件類型> event=<webhookEventId> user=<16 碼>
+```
+
+- `user` 是由 channel secret 衍生的 HMAC 代碼前 16 碼，不是 LINE userId；日誌不含 userId、reply token、訊息內容、座標或任何金鑰。
+- `reply=failed` 或 `outcome=internal_error` 為 WARNING，其餘 INFO。
+- 簽章錯誤、格式錯誤、413、503 是請求層級的問題，不寫 outcome 行（各自寫一行 WARNING）。
+- 資料庫寫入失敗的診斷警告分 `record`、`mark_processing`、`finish` 三類，每類每 60 秒最多一筆並附「上一筆之後略過 N 次」（只在單一程序內計數；目前 `--workers 1`）。
+
+outcome 值（共 15 種）：
+
+| outcome | 意義 | 一般的 reply |
+|---|---|---|
+| `answered` | 查詢完成（說明、站名、站號、位置，含查無結果） | sent |
+| `unsupported` | 貼圖、圖片等，回固定提示 | sent |
+| `ignored` | 不需回覆的事件（加好友、封鎖等，或沒有 reply token） | none |
+| `duplicate` | LINE 重送（webhookEventId 已處理過） | none |
+| `no_event_id` | 沒有可用的 webhookEventId | none |
+| `state_conflict` | received → processing 更新 0 列 | none |
+| `store_unavailable`／`store_error` | 事件紀錄或狀態更新時資料庫無法使用／其他錯誤 | 訊息事件 sent |
+| `no_user_id` | 訊息事件沒有 userId，無法限流 | none |
+| `rate_limited` | 剛好超過每分鐘上限，回「訊息太頻繁」 | sent |
+| `rate_limited_silent` | 已經超過上限，不回覆 | none |
+| `limiter_unavailable` | Redis 無法使用（fail-closed），回「系統暫時無法處理」 | sent |
+| `query_unavailable`／`query_error` | 查詢時資料庫無法使用／其他錯誤 | sent |
+| `internal_error` | 非預期例外（不是回覆失敗） | none |
+
+「一般的 reply」是 Reply API 呼叫成功時的值；呼叫失敗時任何一列都會是 `reply=failed`。
+
+#### 統計的定義
+
+- **`reply=sent` 代表 Reply API 呼叫成功**（LINE 平台回 2xx，SDK 正常返回），**不代表使用者已經看到或收到訊息**（手機離線、封鎖等情況 LINE 不會通知我們）。
+- **outcome 是「處理結果」，不是「送達結果」**：`outcome=answered reply=failed` 代表查詢完成但 Reply API 呼叫失敗。
+  計算「成功回覆」一律以 `reply=sent` 為準，不能以 `outcome=answered` 計算；故障原因看 outcome，兩者交叉看。
+- 請求層級的失敗（簽章錯誤等）沒有 outcome 行，不計入事件總數。
+
+#### 統計指令（唯讀，只輸出數字）
+
+只改第 2 行 `SINCE=`（`today`、`-1h` 或 `"2026-12-01 09:00"`）：
+
+```bash
+sudo bash -euo pipefail -c '
+SINCE="today"   # 也可以寫 "2026-12-01 09:00" 或 "-1h"
+J=$(journalctl -u youbike-api --since "$SINCE" --no-pager -o cat) || { echo "ERROR: 讀不到 journal"; exit 1; }
+L=$( { printf "%s\n" "$J" | grep -oE "^(INFO|WARNING) line_webhook: LINE event outcome=[a-z_]+ reply=(sent|failed|none)" || [ $? -eq 1 ]; } | sed -E "s/.* outcome=//")
+echo "事件總數：$(printf "%s" "$L" | grep -c . || true)"
+echo "Reply API 呼叫成功（reply=sent）：$(printf "%s" "$L" | grep -c " reply=sent$" || true)"
+echo "Reply API 呼叫失敗（reply=failed）：$(printf "%s" "$L" | grep -c " reply=failed$" || true)"
+echo "依 outcome／reply 分組："
+printf "%s" "$L" | grep . | sort | uniq -c | sort -rn || true
+'
+```
+
+- 只輸出筆數與 `outcome／reply` 分組，不輸出 event id 或使用者代碼。
+- 讀不到 journal 時印 `ERROR` 並以非 0 結束；「事件總數：0」代表這段時間沒有事件。
+
+### 已知限制
+
+- **限流時間窗**：以 `floor(Unix 秒數 / 60)` 計算，對齊整分鐘（固定時間窗）；跨分鐘連傳時，計數會分到兩個時間窗，最多可在短時間內通過 2 倍上限。符合設計。
+- **Redis 重啟後計數歸零**：不持久化，符合設計（計數只保留 120 秒）。
+- **站名查詢**（B1a、B1a-2）：查詢前會去掉回覆標題的「（行政區）」與附近查詢的「 約 N 公尺」，但行政區不當查詢條件，
+  仍是站名子字串搜尋、依站名排序取前 5 筆；沒有行政區的站，附近查詢標題不處理。
+- **測試範圍**：資料庫失敗以假物件模擬（`record`、`mark_processing`、`finish` 丟例外），沒有模擬「PostgreSQL 已 COMMIT、回應卻在途中斷線」；
+  這是事件處理 at-most-once 設計本身的限制。`mark_processing` 失敗時，事件實際狀態不確定（可能仍是 received），由清理工作處理。
+- **unit 檔註解過時**：`youbike-api.service` 開頭的「LINE 金鑰…本檔不建立該檔案」寫於 API-3，下次修改 unit 檔時一併更新；不影響執行。
