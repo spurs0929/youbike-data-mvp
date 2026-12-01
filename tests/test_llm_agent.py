@@ -360,17 +360,64 @@ def test_empty_reply_uses_fallback(value):
     assert result.outcome == "empty_reply" and result.text == FALLBACK_REPLY
 
 
-def test_unknown_item_types_do_not_crash():
+def test_unknown_item_types_are_ignored():
     response = ModelResponse(
         (
             {"type": "web_search_call", "id": "ws_1"},
-            "not-a-mapping",
             {"type": "message", "content": "純文字內容"},
             {"type": "message", "content": [{"type": "refusal", "refusal": "x"}, 1]},
         )
     )
     result = make_agent(FakeClient(response)).respond("市政府")
     assert result.outcome == "answered" and result.text == "純文字內容"
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        ("not-a-mapping", {"type": "message", "content": "x"}),
+        ({"type": 123, "content": "x"},),
+        ({"content": "沒有 type"},),
+    ],
+    ids=["not_mapping", "type_not_string", "missing_type"],
+)
+def test_malformed_items_are_protocol_errors(items):
+    result = make_agent(FakeClient(ModelResponse(items))).respond("市政府")
+    assert result.outcome == "protocol_error"
+
+
+def test_too_many_items_is_protocol_error():
+    items = tuple(
+        {"type": "web_search_call"} for _ in range(llm_agent.MAX_RESPONSE_ITEMS + 1)
+    )
+    result = make_agent(FakeClient(ModelResponse(items))).respond("市政府")
+    assert result.outcome == "protocol_error"
+
+
+def test_oversized_readable_text_is_protocol_error():
+    big = "站" * (llm_agent.MAX_RESPONSE_TEXT_BYTES // 3 + 1)  # UTF-8 每字 3 bytes
+    result = make_agent(FakeClient(text(big))).respond("市政府")
+    assert result.outcome == "protocol_error" and "站站站" not in result.text
+
+
+def test_oversized_arguments_is_protocol_error():
+    repo = SpyRepository()
+    huge = json.dumps({"keyword": "x" * llm_agent.MAX_RESPONSE_TEXT_BYTES})
+    result = make_agent(FakeClient(tools(fcall(arguments=huge))), repo).respond(
+        "市政府"
+    )
+    assert result.outcome == "protocol_error" and repo.queries == 0
+
+
+def test_oversized_opaque_reasoning_is_protocol_error():
+    reasoning = {
+        "type": "reasoning",
+        "encrypted_content": "A" * (llm_agent.MAX_RESPONSE_BYTES + 1),
+    }
+    result = make_agent(FakeClient(tools(fcall(), extra=(reasoning,)))).respond(
+        "市政府"
+    )
+    assert result.outcome == "protocol_error"
 
 
 def test_non_model_response_is_protocol_error():
@@ -662,3 +709,81 @@ def test_scan_limit_before_sending_fails_closed(monkeypatch):
     monkeypatch.setattr(llm_agent, "scan_sensitive", over_limit)
     result = agent.respond("市政府")
     assert result.outcome == "unsafe_context" and client.calls == []
+
+
+# ================================================================ B2b 審查 P1-1：執行前檢查執行次數
+
+
+def test_execution_limit_is_checked_before_querying(monkeypatch):
+    monkeypatch.setattr(llm_agent, "MAX_TOOL_EXECUTIONS", 1)
+    repo = SpyRepository()
+    client = FakeClient(tools(fcall("c1"), fcall("c2")), text("好"))
+    result = make_agent(client, repo).respond("市政府")
+    assert result.outcome == "tool_execution_limit"
+    assert repo.queries == 1  # 第二個合法請求沒有查詢 Repository
+    assert result.tool_executions == 1
+
+
+def test_invalid_requests_do_not_use_execution_quota(monkeypatch):
+    monkeypatch.setattr(llm_agent, "MAX_TOOL_EXECUTIONS", 1)
+    repo = SpyRepository()
+    client = FakeClient(
+        tools(
+            fcall("bad1", name="delete_all"), fcall("bad2", arguments="{}"), fcall("ok")
+        ),
+        text("好"),
+    )
+    result = make_agent(client, repo).respond("市政府")
+    assert result.outcome == "answered"
+    assert (result.tool_requests, result.tool_executions, repo.queries) == (3, 1, 1)
+
+
+# ================================================================ B2b 審查 P1-2：模型產生的內容再送回前要掃描
+
+
+@pytest.mark.parametrize(
+    "extra,call",
+    [
+        (({"type": "message", "content": f"先記下 {SECRETS[0]}"},), fcall()),
+        ((), fcall(arguments=json.dumps({"keyword": SECRETS[0]}))),
+        (
+            (
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": CANARY}],
+                },
+            ),
+            fcall(),
+        ),
+        (
+            ({"type": "message", "content": "U0123456789abcdef0123456789abcdef"},),
+            fcall(),
+        ),
+    ],
+    ids=[
+        "message_secret",
+        "arguments_secret",
+        "reasoning_summary_canary",
+        "message_user_id",
+    ],
+)
+def test_model_output_with_sensitive_data_is_not_replayed(extra, call):
+    repo = SpyRepository()
+    client = FakeClient(tools(call, extra=extra), text("好"))
+    result = make_agent(client, repo).respond("市政府")
+    assert result.outcome == "unsafe_context"
+    assert len(client.calls) == 1  # 不再送回模型
+    assert repo.queries == 0  # 掃描在執行工具之前
+
+
+def test_opaque_reasoning_content_is_replayed_without_false_positive():
+    # 加密內容像長 token：屬於協定必須原樣傳回的不透明資料，不掃描、不誤判
+    reasoning = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "encrypted_content": "gAAAAB" + "Ab1+/" * 40,
+    }
+    client = FakeClient(tools(fcall(), extra=(reasoning,)), text("好"))
+    result = make_agent(client).respond("市政府")
+    assert result.outcome == "answered"
+    assert reasoning in client.calls[1]["input_items"]

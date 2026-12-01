@@ -18,9 +18,15 @@ SDK 轉接器與 API key 在 B2c 加入。本模組不寫日誌；回傳的 Agen
      （canary、金鑰樣式、已知秘密值、LINE userId、PII）；命中或超過掃描上限 → 不送、固定回覆。
      模型回傳的 reasoning 等項目照協定原樣傳回，不掃描（內容是模型自己產生的加密資料）。
 5. 呼叫後：超過 deadline → 不採用結果；回覆被 token 上限截斷（incomplete）→ 不送出不完整內容。
+   回應結構（B2b 審查 P2-3）：項目數、可讀文字累計、整份大小都有上限；項目不是 dict 或 type 不是字串
+   → 協定異常。
+   模型產生的可讀內容（訊息文字、工具名稱與參數、reasoning 摘要）在執行工具與放回下一次輸入之前，
+   先以步驟 4 的安全掃描檢查（B2b 審查 P1-2）；reasoning 的加密內容是不透明資料，照協定原樣傳回、不掃描。
 6. 工具呼叫（P1-3）：
    - 一次回傳的批次中，call_id 缺少、不是字串、重複（含與先前批次重複）→ 協定異常，整批不執行。
    - 工具「請求」累計（含不合法的）超過 MAX_TOOL_REQUESTS → 整批不執行。
+   - 執行前先判斷這個請求會不會真的查詢 Repository（工具在白名單且參數通過驗證）；
+     會的話先確認執行次數還有額度，才執行（B2b 審查 P1-1）。不合法的請求不佔執行次數。
    - 每個工具執行前再檢查 deadline；工具結果累計位元組超過 MAX_TOOL_RESULT_TOTAL_BYTES → 結束。
    - 工具結果交給模型前也要通過步驟 4 的安全掃描。
    - 回傳格式依 Responses API：先放回模型回傳的項目（含 function_call、reasoning），
@@ -52,10 +58,14 @@ from llm_guard import (
     scan_sensitive,
 )
 from llm_tools import (
-    STATUS_INVALID_ARGUMENTS,
-    STATUS_UNKNOWN_TOOL,
     TOOL_DEFINITIONS,
+    TOOL_GET_STATION,
+    TOOL_NAMES,
+    TOOL_SEARCH_STATIONS,
+    ToolArgumentError,
     execute_tool,
+    validate_search_arguments,
+    validate_station_arguments,
 )
 from repository import StationRepository
 
@@ -72,6 +82,11 @@ MIN_CALL_S = 1.0  # 剩餘時間少於這個值就不再呼叫模型
 MAX_INPUT_TOKENS_PER_CALL = 6000  # 單次呼叫的輸入估算上限
 MESSAGE_TOKEN_BUDGET = 16000  # 每則訊息（所有呼叫的輸入＋輸出）估算上限
 MEMORY_TURNS = 2
+MAX_RESPONSE_ITEMS = 16  # 模型一次回傳的項目數上限
+MAX_RESPONSE_TEXT_BYTES = (
+    16 * 1024
+)  # 可讀文字（訊息、工具名稱與參數、reasoning 摘要）累計上限
+MAX_RESPONSE_BYTES = 64 * 1024  # 整份回應序列化後的上限（含 reasoning 加密內容）
 
 # ---------------------------------------------------------------- 結果代碼
 
@@ -239,6 +254,64 @@ def _output_text(items: Sequence[Mapping[str, Any]]) -> str:
     return "".join(parts)
 
 
+def _readable_texts(item: Mapping[str, Any]) -> list[str]:
+    """模型回傳項目中「會再送回模型、且可讀」的文字。reasoning 的加密內容不在內（不透明資料）。"""
+    kind = item.get("type")
+    texts: list[str] = []
+    if kind == "message":
+        text = _output_text([item])
+        if text:
+            texts.append(text)
+    elif kind == "function_call":
+        for key in ("name", "arguments"):
+            if isinstance(item.get(key), str):
+                texts.append(item[key])
+    elif kind == "reasoning":
+        summary = item.get("summary")
+        if isinstance(summary, list):
+            for part in summary:
+                if isinstance(part, Mapping) and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+    return texts
+
+
+def _check_structure(items: tuple[Any, ...]) -> None:
+    """模型回應的結構與大小（B2b 審查 P2-3）；不符時丟 _Stop(protocol_error)。"""
+    if len(items) > MAX_RESPONSE_ITEMS:
+        raise _Stop(OUTCOME_PROTOCOL_ERROR)
+    readable = 0
+    for item in items:
+        if not isinstance(item, Mapping) or not isinstance(item.get("type"), str):
+            raise _Stop(OUTCOME_PROTOCOL_ERROR)
+        readable += sum(len(t.encode("utf-8")) for t in _readable_texts(item))
+    if readable > MAX_RESPONSE_TEXT_BYTES:
+        raise _Stop(OUTCOME_PROTOCOL_ERROR)
+    try:
+        size = len(
+            json.dumps(list(items), ensure_ascii=False, default=str).encode("utf-8")
+        )
+    except (TypeError, ValueError):
+        raise _Stop(OUTCOME_PROTOCOL_ERROR) from None
+    if size > MAX_RESPONSE_BYTES:
+        raise _Stop(OUTCOME_PROTOCOL_ERROR)
+
+
+def _would_query(name: object, arguments: object) -> bool:
+    """這個工具請求會不會真的查詢 Repository（工具在白名單且參數通過驗證）。"""
+    if not isinstance(name, str) or name not in TOOL_NAMES:
+        return False
+    try:
+        if name == TOOL_SEARCH_STATIONS:
+            validate_search_arguments(arguments)
+        elif name == TOOL_GET_STATION:
+            validate_station_arguments(arguments)
+        else:  # 白名單新增工具時必須在這裡補上驗證
+            return False
+    except ToolArgumentError:
+        return False
+    return True
+
+
 class _Stop(Exception):
     """流程提前結束（不是錯誤）：帶結果代碼與例外類別名稱。"""
 
@@ -358,20 +431,23 @@ class _Run:
             is_last = index == MAX_MODEL_CALLS - 1
             response = self.call_model(input_items, tools_enabled=not is_last)
             calls = [
-                item
-                for item in response.items
-                if isinstance(item, Mapping) and item.get("type") == "function_call"
+                item for item in response.items if item.get("type") == "function_call"
             ]
             if not calls:
                 return self.finish(response)
             if is_last:
                 raise _Stop(OUTCOME_TOOL_AFTER_FINAL)
-            outputs = self.run_tools(calls)
-            input_items.extend(
+            replay = [
                 dict(item)
                 for item in response.items
-                if isinstance(item, Mapping) and item.get("type") in _REPLAY_TYPES
+                if item.get("type") in _REPLAY_TYPES
+            ]
+            # 模型產生、即將再送回模型的可讀內容：先掃描再執行工具（參數含秘密值時不執行）
+            self.check_safe(
+                *(text for item in replay for text in _readable_texts(item))
             )
+            outputs = self.run_tools(calls)
+            input_items.extend(replay)
             input_items.extend(outputs)
             # 工具執行耗盡時間時，下一次 call_model 開頭的剩餘時間檢查會擋下（不再呼叫模型）
         raise _Stop(OUTCOME_TOOL_AFTER_FINAL)  # 不會走到（最後一次一定結束）
@@ -413,6 +489,7 @@ class _Run:
             response.items, tuple
         ):
             raise _Stop(OUTCOME_PROTOCOL_ERROR)
+        _check_structure(response.items)
         used_in = (
             response.input_tokens if _is_count(response.input_tokens) else estimate
         )
@@ -445,13 +522,15 @@ class _Run:
         for call in calls:
             if self.remaining() < 0:
                 raise _Stop(OUTCOME_TIME_BUDGET)
+            queries = _would_query(call.get("name"), call.get("arguments"))
+            if queries:
+                # 執行前檢查：額度用完就不查詢
+                if self.tool_executions >= MAX_TOOL_EXECUTIONS:
+                    raise _Stop(OUTCOME_TOOL_EXECUTION_LIMIT)
+                self.tool_executions += 1
             result = execute_tool(
                 call.get("name"), call.get("arguments"), self.agent.repository
             )
-            if result.status not in (STATUS_UNKNOWN_TOOL, STATUS_INVALID_ARGUMENTS):
-                self.tool_executions += 1
-                if self.tool_executions > MAX_TOOL_EXECUTIONS:
-                    raise _Stop(OUTCOME_TOOL_EXECUTION_LIMIT)
             self.tool_result_bytes += len(result.content.encode("utf-8"))
             if self.tool_result_bytes > MAX_TOOL_RESULT_TOTAL_BYTES:
                 raise _Stop(OUTCOME_TOOL_RESULT_LIMIT)
