@@ -11,8 +11,15 @@
    （程式碼字面值，不是環境裡的名稱），其他變數只回報數量 blocked_other。環境變數的原始名稱與值
    一律不回傳（名稱本身也可能被誤設成秘密）。
 3. key 只從 OPENAI_API_KEY 讀取；缺少或格式不符 → 不建立 client。
-4. 建立過程的任何例外都在本模組內吸收，只回 REASON_CLIENT_ERROR；持有 key 的函式不會丟出例外，
-   key 不會出現在任何 traceback 的 frame locals。
+4. 建立過程的任何 Exception 都在本模組內吸收，只回固定的 REASON_CLIENT_ERROR 結果，不保留原始例外。
+   持有 key 或 SDK 的函式（_setup_with_key、_build_sdk）一定正常 return，因此它們的 frame
+   不會出現在 Exception 的 traceback。SDK 建好後若後續步驟失敗，會關閉 SDK 釋放連線，
+   關閉失敗也不讓例外逸出。
+   安全邊界（本模組做不到的事）：
+   - KeyboardInterrupt／SystemExit 等非 Exception 的 BaseException 刻意不攔截；在持有 key 的期間
+     發生時，traceback 會包含持有 key 的 frame。
+   - 執行中直接讀取 frame 或物件的工具（除錯器、sys.settrace／sys.setprofile、記憶體傾印、
+     第四節列出的 locals 收集工具）不在防護範圍內；client 建立後，key 也一直存在 SDK 物件裡。
 
 二、client 設定（SDK 3.61.0、httpx2 2.14.0 原始碼確認過的行為）
 - base_url 固定為官方端點，不讓 SDK 讀 OPENAI_BASE_URL。max_retries=0。
@@ -166,26 +173,59 @@ def quiet_third_party_loggers() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
+# 失敗時回傳事先建好的結果：處理失敗的路徑不需要再建立任何物件
+_CLIENT_ERROR_RESULT = SetupResult(None, REASON_CLIENT_ERROR)
+
+
 def create_openai_client() -> SetupResult:
     """正式程式使用的入口：檢查環境變數與 key，條件都成立才 import SDK 並建立 client。不丟例外。"""
     return _create_openai_client()
 
 
 def _create_openai_client(*, _transport: Any = None) -> SetupResult:
-    """_transport 只給測試注入假的 HTTP transport（見模組說明第四節）。不丟例外。"""
-    known, other = blocked_environment()
-    if known or other:
-        return SetupResult(None, REASON_UNSAFE_ENV, known, other)
-    key = os.environ.get(API_KEY_ENV)
-    if not key:
-        return SetupResult(None, REASON_MISSING_KEY)
-    if not is_valid_api_key(key):
-        return SetupResult(None, REASON_INVALID_KEY)
-    sdk = _build_sdk(key, _transport)
-    del key
-    if sdk is None:
-        return SetupResult(None, REASON_CLIENT_ERROR)
-    return SetupResult(OpenAiModelClient(sdk, _BUILD_TOKEN), REASON_OK)
+    """_transport 只給測試注入假的 HTTP transport（見模組說明第四節）。不丟 Exception。
+
+    本函式不持有 key；持有 key 與 SDK 的步驟都在 _setup_with_key()。
+    """
+    try:
+        known, other = blocked_environment()
+        if known or other:
+            return SetupResult(None, REASON_UNSAFE_ENV, known, other)
+    except Exception:  # noqa: BLE001 — 無法確認環境是否安全 → 不啟用
+        return _CLIENT_ERROR_RESULT
+    return _setup_with_key(_transport)
+
+
+def _setup_with_key(transport: Any) -> SetupResult:
+    """讀 key、建立 SDK 與 client。任何 Exception 都吸收並回固定結果，一定正常 return，
+    因此本函式的 frame（含 key、sdk）不會出現在 Exception 的 traceback。
+
+    SDK 建好之後若後續步驟失敗，關閉 SDK 釋放連線；關閉本身失敗也不讓例外逸出。
+    KeyboardInterrupt／SystemExit 等非 Exception 的 BaseException 刻意不攔截。
+    """
+    sdk = None
+    try:
+        key = os.environ.get(API_KEY_ENV)
+        if not key:
+            return SetupResult(None, REASON_MISSING_KEY)
+        if not is_valid_api_key(key):
+            return SetupResult(None, REASON_INVALID_KEY)
+        sdk = _build_sdk(key, transport)
+        del key
+        if sdk is None:
+            return _CLIENT_ERROR_RESULT
+        result = SetupResult(OpenAiModelClient(sdk, _BUILD_TOKEN), REASON_OK)
+        sdk = None  # 成功：連線的所有權交給 OpenAiModelClient
+        return result
+    except Exception:  # noqa: BLE001 — 不保留例外內容
+        _close_quietly(sdk)
+        return _CLIENT_ERROR_RESULT
+
+
+def _close_quietly(sdk: Any) -> None:
+    if sdk is not None:
+        with contextlib.suppress(Exception):
+            sdk.close()
 
 
 def _tls_context_is_safe(context: object) -> bool:

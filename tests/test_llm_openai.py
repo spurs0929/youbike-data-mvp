@@ -1028,6 +1028,125 @@ def test_setup_never_raises_and_hides_key(with_key, monkeypatch):
     assert_no_leak(repr(result))
 
 
+# ---------------------------------------------------------------- 審查修正（7d1b6bc8）：初始化路徑
+
+# 審查時實測過的五個故障注入位置
+SETUP_FAULTS = ["scan_env", "read_key", "validate_key", "client_init", "result_init"]
+SDK_BUILT_FAULTS = {"client_init", "result_init"}
+
+
+def inject_setup_fault(monkeypatch, where, exc):
+    def boom(*args, **kwargs):
+        raise exc
+
+    if where == "scan_env":  # ① blocked_environment()
+        monkeypatch.setattr(llm_openai, "blocked_environment", boom)
+    elif where == "read_key":  # ② os.environ.get()：可正常走訪，讀 key 時失敗
+
+        class BrokenEnviron(dict):
+            def get(self, *args, **kwargs):
+                raise exc
+
+        monkeypatch.setattr(llm_openai, "os", SimpleNamespace(environ=BrokenEnviron()))
+    elif where == "validate_key":  # ③ is_valid_api_key()：此時 key 已在 locals
+        monkeypatch.setattr(llm_openai, "is_valid_api_key", boom)
+    elif where == "client_init":  # ④ SDK 已建立，OpenAiModelClient 建構失敗
+        monkeypatch.setattr(OpenAiModelClient, "__init__", boom)
+    elif where == "result_init":  # ⑤ SDK 與 client 已建立，SetupResult 建構失敗
+        monkeypatch.setattr(llm_openai, "SetupResult", boom)
+    else:
+        raise AssertionError(where)
+
+
+def spy_sdk_close(monkeypatch, *, fail=False):
+    import openai
+
+    closed = []
+    original_close = openai.OpenAI.close
+
+    def spy(self):
+        closed.append(self)
+        original_close(self)
+        if fail:
+            raise RuntimeError(f"close boom {FAKE_KEY}")
+
+    monkeypatch.setattr(openai.OpenAI, "close", spy)
+    return closed
+
+
+@pytest.mark.parametrize("where", SETUP_FAULTS)
+def test_setup_fault_returns_fixed_result(with_key, monkeypatch, where):
+    closed = spy_sdk_close(monkeypatch)
+    inject_setup_fault(monkeypatch, where, RuntimeError(f"boom {FAKE_KEY}"))
+    result = create_openai_client()  # 不丟例外 → 不會產生含 key frame 的 traceback
+    assert result is llm_openai._CLIENT_ERROR_RESULT
+    assert result == SetupResult(None, "client_error")
+    assert_no_leak(repr(result))
+    if where in SDK_BUILT_FAULTS:
+        # SDK 建好後的失敗：連線池必須關閉
+        assert len(closed) == 1
+        assert closed[0]._client.is_closed
+    else:
+        assert closed == []
+
+
+@pytest.mark.parametrize("where", sorted(SDK_BUILT_FAULTS))
+def test_setup_fault_with_close_failure_does_not_escape(with_key, monkeypatch, where):
+    closed = spy_sdk_close(monkeypatch, fail=True)
+    inject_setup_fault(monkeypatch, where, MemoryError())
+    result = create_openai_client()  # 關閉失敗也不丟例外
+    assert result is llm_openai._CLIENT_ERROR_RESULT
+    assert len(closed) == 1
+    assert closed[0]._client.is_closed
+
+
+@pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("where", SETUP_FAULTS)
+def test_setup_does_not_swallow_base_exceptions(with_key, monkeypatch, where, exc_type):
+    # 刻意設計：KeyboardInterrupt／SystemExit 不攔截（見模組說明第一節第 4 點的安全邊界）
+    inject_setup_fault(monkeypatch, where, exc_type())
+    with pytest.raises(exc_type):
+        create_openai_client()
+
+
+def test_successful_setup_keeps_sdk_open(with_key, monkeypatch):
+    closed = spy_sdk_close(monkeypatch)
+    result = create_openai_client()
+    try:
+        assert result.reason == "ok"
+        assert closed == []
+        assert not result.client._sdk._client.is_closed
+    finally:
+        result.client.close()
+    assert len(closed) == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux／macOS：環境變數名稱區分大小寫")
+def test_lowercase_api_key_name_is_blocked_on_posix(monkeypatch, with_key):
+    # 小寫 openai_api_key 是另一個變數，不是 key 來源：計入 blocked_other，名稱不回傳
+    monkeypatch.setenv("openai_api_key", FAKE_KEY)
+    result = create_openai_client()
+    assert (result.client, result.reason) == (None, "unsafe_env")
+    assert (result.blocked_known, result.blocked_other) == ((), 1)
+    assert "openai_api_key" not in repr(result)
+    assert_no_leak(repr(result))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows：環境變數名稱不分大小寫")
+def test_lowercase_api_key_name_is_the_key_on_windows(monkeypatch):
+    # Windows 的 os.environ 把名稱轉成大寫：openai_api_key 就是 OPENAI_API_KEY
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    monkeypatch.setenv("openai_api_key", FAKE_KEY)
+    assert os.environ.get(API_KEY_ENV) == FAKE_KEY
+    result = create_openai_client()
+    try:
+        assert result.reason == "ok"
+        assert (result.blocked_known, result.blocked_other) == ((), 0)
+    finally:
+        if result.client is not None:
+            result.client.close()
+
+
 def test_agent_absorbs_adapter_errors(with_key):
     recorder = Recorder(httpx2.ReadTimeout("t"))
     with make_client(recorder) as client:
