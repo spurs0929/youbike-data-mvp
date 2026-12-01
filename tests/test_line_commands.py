@@ -3,6 +3,7 @@
 只用 InMemoryStationRepository 或假 repository，不連網、不需要資料庫。
 """
 
+import re
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -11,14 +12,17 @@ import pytest
 from line_commands import (
     HELP_TEXT,
     INVALID_LOCATION_TEXT,
+    KNOWN_DISTRICTS,
     MAX_QUERY_LENGTH,
     MAX_REPLY_STATIONS,
     NEARBY_RADIUS_M,
     TOO_LONG_TEXT,
     LineCommandHandler,
     display_name,
+    format_station,
     format_status_line,
     format_time,
+    strip_district_suffix,
 )
 from repository import (
     InMemoryStationRepository,
@@ -381,3 +385,121 @@ def test_missing_info_time_falls_back_to_slot_time():
         "市府"
     )
     assert "資料時間 14:55" in text
+
+
+# ================================================================ 說明不列站號（B1a）
+
+
+def test_help_text_has_no_station_id_example():
+    assert "站號" not in HELP_TEXT
+    assert (
+        re.search(r"[0-9]{6,}", HELP_TEXT) is None
+    )  # 「500 公尺」「5 分鐘」可以，站號不行
+    assert "市政府" in HELP_TEXT  # 站名範例仍在
+
+
+def test_station_id_lookup_still_works_after_help_change():
+    stations = [station("500101001", "YouBike2.0_捷運市政府站")]
+    assert handler(stations).reply_for_text("500101001").startswith("捷運市政府站")
+
+
+# ================================================================ 查詢前去行政區尾綴（B1a）
+
+
+@pytest.mark.parametrize(
+    "typed,expected",
+    [
+        ("市政府（信義區）", "市政府"),  # 回覆實際的格式：全形
+        ("市政府(信義區)", "市政府"),  # 半形
+        ("市政府(信義區）", "市政府"),  # 混用
+        ("市政府 （信義區）", "市政府"),  # 括號前有空白
+        ("市政府（ 信義區 ）", "市政府"),  # 括號內有空白
+        ("捷運市政府站(3號出口)（信義區）", "捷運市政府站(3號出口)"),  # 只去最後一組
+        ("臺大圖書館（臺大公館校區）", "臺大圖書館"),  # sarea 的特殊區域
+        ("捷運市政府站(3號出口)", "捷運市政府站(3號出口)"),  # 不是行政區
+        (
+            "臺北市立大學(天母校區)",
+            "臺北市立大學(天母校區)",
+        ),  # 真實站名，校區不是行政區
+        (
+            "國立臺灣戲曲學院(內湖校區)",
+            "國立臺灣戲曲學院(內湖校區)",
+        ),  # 「內湖校區」≠「內湖區」
+        ("臺北市政府", "臺北市政府"),  # 沒有括號
+        ("市府（板橋區）", "市府（板橋區）"),  # 未知區域（新北）：不去掉
+        ("市府（信義）", "市府（信義）"),  # 不完整的名稱
+        ("（信義區）", "（信義區）"),  # 去掉會是空字串：原樣
+        ("　（信義區）", "　（信義區）"),  # 前面只有空白：原樣
+        ("市政府（信義區）（信義區）", "市政府（信義區）"),  # 只去一次
+        ("信義區", "信義區"),
+        ("市政府（信義區）站", "市政府（信義區）站"),  # 不在結尾
+        ("市政府((信義區))", "市政府((信義區))"),  # 巢狀括號不處理
+    ],
+)
+def test_strip_district_suffix(typed, expected):
+    assert strip_district_suffix(typed) == expected
+
+
+def test_known_districts_match_source_data():
+    # 臺北市 12 區＋臺大公館校區（來源 sarea 的全部值，2026-12-01 查證）
+    assert len(KNOWN_DISTRICTS) == 13
+    assert "臺大公館校區" in KNOWN_DISTRICTS
+    assert all(name.endswith("區") for name in KNOWN_DISTRICTS)
+
+
+@pytest.mark.parametrize("district", ["信義區", "臺大公館校區"])
+def test_copied_station_title_from_reply_finds_the_station(district):
+    target = station("500101001", "YouBike2.0_捷運市政府站(3號出口)", district=district)
+    stations = [target, station("500101002", "YouBike2.0_市府轉運站")]
+    title = format_station(target, NOW).split("\n")[0]  # 回覆裡實際顯示的第一行
+    assert title == f"捷運市政府站(3號出口)（{district}）"
+    text = handler(stations).reply_for_text(title)
+    assert "符合「捷運市政府站(3號出口)」的站點" in text
+    assert "市府轉運站" not in text
+
+
+def test_stripped_keyword_is_what_reaches_repository():
+    repo = SpyRepository()
+    handler(repository=repo).reply_for_text("  市政府（信義區） ")
+    assert repo.calls[0] == ("search_by_name", "市政府", MAX_REPLY_STATIONS)
+
+
+def test_suffix_only_input_does_not_become_empty_query():
+    repo = SpyRepository()
+    handler(repository=repo).reply_for_text("（信義區）")
+    assert repo.calls[0] == ("search_by_name", "（信義區）", MAX_REPLY_STATIONS)
+
+
+def test_name_with_campus_parentheses_is_searched_unchanged():
+    repo = SpyRepository()
+    handler(repository=repo).reply_for_text("臺北市立大學(天母校區)")
+    assert repo.calls[0][1] == "臺北市立大學(天母校區)"
+
+
+def test_copied_title_slightly_over_limit_is_accepted_after_stripping():
+    name = "站" * MAX_QUERY_LENGTH
+    repo = SpyRepository()
+    handler(repository=repo).reply_for_text(name + "（信義區）")
+    assert repo.calls[0][1] == name
+
+
+def test_overlong_text_is_still_rejected_after_stripping():
+    repo = SpyRepository()
+    text = handler(repository=repo).reply_for_text(
+        "站" * (MAX_QUERY_LENGTH + 1) + "（信義區）"
+    )
+    assert text == TOO_LONG_TEXT
+    assert repo.calls == []
+
+
+def test_station_id_with_district_suffix_is_looked_up_as_id():
+    stations = [station("500101001", "YouBike2.0_捷運市政府站")]
+    text = handler(stations).reply_for_text("500101001（信義區）")
+    assert text.startswith("捷運市政府站（信義區）")
+
+
+def test_reply_still_shows_district():
+    text = handler([station("500101001", "YouBike2.0_捷運市政府站")]).reply_for_text(
+        "捷運市政府站"
+    )
+    assert "捷運市政府站（信義區）" in text

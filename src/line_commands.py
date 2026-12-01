@@ -4,9 +4,12 @@
 所有查詢經由 StationRepository；本模組不碰 LINE SDK，可以只用 InMemoryStationRepository 測試。
 
 指令：
-- 「說明」「help」「?」等：使用說明。
-- 純數字 1～32 碼：視為站號，查單站。
+- 「說明」「help」「?」等：使用說明（B1a 起不再列出站號範例：使用者不會記 9 碼站號，回覆也不顯示站號）。
+- 純數字 1～32 碼：視為站號，查單站（功能保留，只是不寫在說明裡）。
 - 其他文字（去除前後空白後 1～50 字）：站名關鍵字搜尋，最多顯示 MAX_REPLY_STATIONS 站。
+  查詢前先去掉結尾的「（○○區）」或「(○○區)」（B1a，見 strip_district_suffix），
+  讓使用者複製回覆裡的「站名（行政區）」再查也找得到。只處理 KNOWN_DISTRICTS 裡的名稱，
+  站名本身的括號（例如「(3號出口)」「(天母校區)」）不受影響。
   查詢成功但 0 筆、且關鍵字含「台」或「臺」時，兩字互換後再查一次（最多多查一次）；
   查詢失敗（資料庫無法使用、逾時等例外）不會再查。站名一律照資料原樣顯示。
 - 位置訊息：附近 NEARBY_RADIUS_M 公尺內，依距離最多 MAX_REPLY_STATIONS 站。
@@ -44,10 +47,32 @@ TAI_SWAP = str.maketrans({"台": "臺", "臺": "台"})
 HELP_WORDS = frozenset({"說明", "使用說明", "幫助", "help", "?", "？"})
 STATION_ID_PATTERN = re.compile(r"[0-9]{1,32}")
 
+# 臺北市 YouBike 2.0 來源資料 sarea 欄位的全部值（12 個行政區＋臺大公館校區；2026-12-01 查證）。
+# 回覆以「站名（district）」顯示，查詢前只去掉這些名稱的尾綴。
+# 不在清單裡的名稱（例如新增區域）不會被去掉：查詢結果與 B1a 之前相同，不會誤刪。
+KNOWN_DISTRICTS = frozenset(
+    {
+        "中正區",
+        "大同區",
+        "中山區",
+        "松山區",
+        "大安區",
+        "萬華區",
+        "信義區",
+        "士林區",
+        "北投區",
+        "內湖區",
+        "南港區",
+        "文山區",
+        "臺大公館校區",
+    }
+)
+# 結尾的一組括號（全形或半形，可混用）；括號內不可再有括號。前面的站名至少 1 字。
+DISTRICT_SUFFIX_PATTERN = re.compile(r"(.+?)\s*[(（]([^()（）]+)[)）]")
+
 HELP_TEXT = (
     "YouBike 站點查詢\n"
     "・輸入站名關鍵字，例如：市政府\n"
-    "・輸入站號，例如：500101001\n"
     "・傳送位置：查附近 500 公尺內的站點\n"
     "資料約每 5 分鐘更新，實際車數以現場為準。"
 )
@@ -69,6 +94,19 @@ def display_name(status: StationStatus) -> str:
     if name.startswith(NAME_PREFIX):
         name = name[len(NAME_PREFIX) :] or name
     return name
+
+
+def strip_district_suffix(query: str) -> str:
+    """去掉結尾的「（行政區）」或「(行政區)」；括號內不是 KNOWN_DISTRICTS 時原樣回傳。
+
+    例：「捷運市政府站(3號出口)（信義區）」→「捷運市政府站(3號出口)」；
+    「臺北市立大學(天母校區)」不變（天母校區不是行政區）；「（信義區）」本身不變（去掉後會是空字串）。
+    只去掉一次，也不處理大小寫或台／臺（行政區名稱一律用資料原本的寫法）。
+    """
+    match = DISTRICT_SUFFIX_PATTERN.fullmatch(query)
+    if match is None or match.group(2).strip() not in KNOWN_DISTRICTS:
+        return query
+    return match.group(1).strip() or query
 
 
 def format_time(moment: datetime, now: datetime) -> str:
@@ -119,6 +157,8 @@ class LineCommandHandler:
         query = (text or "").strip()
         if not query or query.casefold() in HELP_WORDS:
             return HELP_TEXT
+        # 先去行政區尾綴再檢查長度：複製來的「站名（行政區）」可能剛好超過 50 字
+        query = strip_district_suffix(query)
         if len(query) > MAX_QUERY_LENGTH:
             return TOO_LONG_TEXT
         now = self._clock()

@@ -55,6 +55,19 @@ Webhook 事件冪等與狀態（LINE-2b）。
 除錯需要辨識使用者時，只記 user_log_id()：以 channel secret 衍生的金鑰對 userId 做 HMAC-SHA256，
 取十六進位前 16 碼（64 bit）。同一個 userId 每次得到相同代碼，但無法由代碼反推 userId。
 
+每事件結果（B1a）：每個交給 _process_event 的事件，不論走哪條路徑（含非預期例外、回覆失敗），
+都在 finally 寫剛好一行
+
+    LINE event outcome=<結果> reply=<sent|failed|none> type=<事件類型> event=<webhookEventId> user=<16 碼>
+
+- outcome 是事件的處理結果（值見 OUTCOMES）；reply 是 Reply API 的結果，
+  sent 只在 reply_func 正常返回（LINE 回 2xx）後才設定，呼叫途中丟例外就是 failed。
+- 等級：reply=failed 或 outcome=internal_error 為 WARNING，其餘 INFO。
+- 簽章錯誤、格式錯誤、503、413 是請求層級，不寫 outcome 行（沿用原本的 WARNING）。
+- 其他 WARNING 是診斷日誌（例外類型、狀態衝突），與 outcome 行並存。
+- 資料庫寫入失敗（事件紀錄、結束狀態）的警告每類每 60 秒最多一筆，附期間略過的次數
+  （ThrottledLog，程序內計數：多個 worker 時各自計算；只影響日誌，不改變處理與回覆）。
+
 注意：
 - 讀原始 body 需要 async 端點；SDK 的 MessagingApi 是同步 HTTP 呼叫，
   一律以 run_in_threadpool 執行，等待 LINE 回應時不會卡住事件迴圈（/health 等照常回應）。
@@ -262,23 +275,24 @@ def truncate_reply(text: str) -> str:
     return truncate_utf16(text, MAX_TEXT_LENGTH)
 
 
-def compose_reply(event, handler: LineCommandHandler) -> str | None:
-    """依事件類型產生回覆文字；不需要回覆時回傳 None。會查詢資料庫（同步）。"""
+def compose_reply(event, handler: LineCommandHandler) -> tuple[str | None, str]:
+    """依事件類型產生（回覆文字, outcome）；不需要回覆時文字為 None。會查詢資料庫（同步）。"""
     if not isinstance(event, MessageEvent) or not event.reply_token:
-        return None
+        return None, OUTCOME_IGNORED
     message = event.message
     try:
         if isinstance(message, TextMessageContent):
-            return handler.reply_for_text(message.text)
+            return handler.reply_for_text(message.text), OUTCOME_ANSWERED
         if isinstance(message, LocationMessageContent):
-            return handler.reply_for_location(message.latitude, message.longitude)
+            text = handler.reply_for_location(message.latitude, message.longitude)
+            return text, OUTCOME_ANSWERED
     except RepositoryUnavailableError:
         logger.warning("LINE webhook：資料庫暫時無法使用")
-        return UNAVAILABLE_TEXT
+        return UNAVAILABLE_TEXT, OUTCOME_QUERY_UNAVAILABLE
     except Exception as exc:  # noqa: BLE001 — 查詢錯誤只回固定訊息，細節不給使用者
         logger.error("LINE webhook：查詢失敗（%s）", type(exc).__name__)
-        return ERROR_TEXT
-    return UNSUPPORTED_TEXT
+        return ERROR_TEXT, OUTCOME_QUERY_ERROR
+    return UNSUPPORTED_TEXT, OUTCOME_UNSUPPORTED
 
 
 def _error(status_code: int, detail: str) -> JSONResponse:
@@ -288,6 +302,46 @@ def _error(status_code: int, detail: str) -> JSONResponse:
 RATE_LIMITED_TEXT = "訊息太頻繁了，請稍等一分鐘再試。"
 BUSY_TEXT = "系統暫時無法處理，請稍後再試。"
 UNAVAILABLE_LOG_INTERVAL_SECONDS = 60.0
+STORE_WARNING_INTERVAL_SECONDS = 60.0
+
+# 每事件 outcome 的全部值（B1a）。新增路徑時一併加在這裡，測試會檢查日誌只出現這些值。
+OUTCOME_NO_EVENT_ID = "no_event_id"  # 沒有可用的 webhookEventId，略過
+OUTCOME_STORE_UNAVAILABLE = "store_unavailable"  # 冪等寫入時資料庫無法使用
+OUTCOME_STORE_ERROR = "store_error"  # 冪等寫入其他錯誤（migration 未套用等）
+OUTCOME_DUPLICATE = "duplicate"  # 重送（主鍵已存在）
+OUTCOME_STATE_CONFLICT = "state_conflict"  # received → processing 更新 0 列
+OUTCOME_NO_USER_ID = "no_user_id"  # 訊息事件沒有 userId，無法限流
+OUTCOME_RATE_LIMITED = "rate_limited"  # 剛好超過上限，回「太頻繁」
+OUTCOME_RATE_LIMITED_SILENT = "rate_limited_silent"  # 已超過，不回覆
+OUTCOME_LIMITER_UNAVAILABLE = "limiter_unavailable"  # 限流後端無法使用（fail-closed）
+OUTCOME_IGNORED = "ignored"  # 不需回覆的事件（follow 等，或沒有 reply token）
+OUTCOME_ANSWERED = "answered"  # 查詢完成（說明、站名、站號、位置，含查無結果）
+OUTCOME_UNSUPPORTED = "unsupported"  # 貼圖、圖片等，回固定提示
+OUTCOME_QUERY_UNAVAILABLE = "query_unavailable"  # 查詢時資料庫無法使用
+OUTCOME_QUERY_ERROR = "query_error"  # 查詢時其他錯誤
+OUTCOME_INTERNAL_ERROR = "internal_error"  # 非預期例外（不是回覆失敗）
+OUTCOMES = frozenset(
+    {
+        OUTCOME_NO_EVENT_ID,
+        OUTCOME_STORE_UNAVAILABLE,
+        OUTCOME_STORE_ERROR,
+        OUTCOME_DUPLICATE,
+        OUTCOME_STATE_CONFLICT,
+        OUTCOME_NO_USER_ID,
+        OUTCOME_RATE_LIMITED,
+        OUTCOME_RATE_LIMITED_SILENT,
+        OUTCOME_LIMITER_UNAVAILABLE,
+        OUTCOME_IGNORED,
+        OUTCOME_ANSWERED,
+        OUTCOME_UNSUPPORTED,
+        OUTCOME_QUERY_UNAVAILABLE,
+        OUTCOME_QUERY_ERROR,
+        OUTCOME_INTERNAL_ERROR,
+    }
+)
+REPLY_SENT = "sent"
+REPLY_FAILED = "failed"
+REPLY_NONE = "none"
 
 
 class ThrottledLog:
@@ -314,6 +368,12 @@ class ThrottledLog:
             return False, 0
 
 
+def store_failure_outcome(exc: BaseException) -> str:
+    if isinstance(exc, RepositoryUnavailableError):
+        return OUTCOME_STORE_UNAVAILABLE
+    return OUTCOME_STORE_ERROR
+
+
 def failure_reply(event, exc: BaseException) -> str | None:
     """冪等寫入失敗時的回覆：只回訊息事件（有 reply token），不查詢。"""
     if not isinstance(event, MessageEvent) or not event.reply_token:
@@ -321,6 +381,16 @@ def failure_reply(event, exc: BaseException) -> str | None:
     if isinstance(exc, RepositoryUnavailableError):
         return UNAVAILABLE_TEXT
     return ERROR_TEXT
+
+
+class _EventLog:
+    """一個事件的處理結果；_process_event 的 finally 依此寫一行 outcome。"""
+
+    __slots__ = ("outcome", "reply")
+
+    def __init__(self) -> None:
+        self.outcome = OUTCOME_INTERNAL_ERROR  # 沒有走到任何已知路徑就是非預期例外
+        self.reply = REPLY_NONE
 
 
 def create_line_router(
@@ -355,17 +425,23 @@ def create_line_router(
         config is not None and user_hash_key is not None and rate_limiter is not None
     )
     unavailable_log = ThrottledLog(UNAVAILABLE_LOG_INTERVAL_SECONDS, monotonic)
+    # 資料庫寫入失敗的警告：事件紀錄、結束狀態各自計算（固定分類，不以例外訊息或使用者區分）
+    record_failure_log = ThrottledLog(STORE_WARNING_INTERVAL_SECONDS, monotonic)
+    finish_failure_log = ThrottledLog(STORE_WARNING_INTERVAL_SECONDS, monotonic)
 
     def _now() -> float:
         return clock().timestamp() if clock is not None else time.time()
 
-    def _rate_limit(event, hashed: str | None) -> tuple[bool, str, str | None]:
-        """回傳（是否繼續查詢, 不繼續時的事件狀態, 不繼續時要回覆的文字）。只限制訊息事件。"""
+    def _rate_limit(event, hashed: str | None) -> tuple[bool, str, str | None, str]:
+        """回傳（是否繼續查詢, 不繼續時的事件狀態, 不繼續時要回覆的文字, 不繼續時的 outcome）。
+
+        只限制訊息事件。
+        """
         if not isinstance(event, MessageEvent):
-            return True, STATUS_DONE, None
+            return True, STATUS_DONE, None, ""
         if hashed is None:
             logger.warning("LINE webhook：訊息事件沒有 userId，無法限流，略過")
-            return False, STATUS_DONE, None
+            return False, STATUS_DONE, None, OUTCOME_NO_USER_ID
         try:
             decision = rate_limiter.hit(hashed, _now())
         except RateLimiterUnavailableError as exc:
@@ -377,13 +453,12 @@ def create_line_router(
                     exc,
                     suppressed,
                 )
-            return False, STATUS_FAILED, BUSY_TEXT
+            return False, STATUS_FAILED, BUSY_TEXT, OUTCOME_LIMITER_UNAVAILABLE
         if decision is RateLimitDecision.ALLOWED:
-            return True, STATUS_DONE, None
+            return True, STATUS_DONE, None, ""
         if decision is RateLimitDecision.EXCEEDED_FIRST:
-            logger.info("LINE webhook：使用者超過頻率上限（rate_limited）")
-            return False, STATUS_DONE, RATE_LIMITED_TEXT
-        return False, STATUS_DONE, None
+            return False, STATUS_DONE, RATE_LIMITED_TEXT, OUTCOME_RATE_LIMITED
+        return False, STATUS_DONE, None, OUTCOME_RATE_LIMITED_SILENT
 
     def _finish(event_id: str, status: str) -> None:
         """寫入結束狀態；失敗或 0 列只寫日誌，不影響回覆結果。"""
@@ -395,18 +470,57 @@ def create_line_router(
                     status,
                 )
         except Exception as exc:  # noqa: BLE001 — 狀態寫不進去不影響使用者，事件會逾時改為 failed
-            logger.warning(
-                "LINE webhook：事件狀態寫入失敗（%s，event=%s）",
-                type(exc).__name__,
-                event_id,
-            )
+            should_log, suppressed = finish_failure_log.check()
+            if should_log:
+                logger.warning(
+                    "LINE webhook：事件狀態寫入失敗（%s，event=%s）；上一筆之後略過 %d 次",
+                    type(exc).__name__,
+                    event_id,
+                    suppressed,
+                )
+
+    def _send(result: _EventLog, reply_token: str, text: str) -> None:
+        """呼叫 Reply API；正常返回才記為 sent，丟例外時記為 failed 並往外丟（由呼叫端記錄原因）。"""
+        result.reply = REPLY_FAILED
+        reply_func(reply_token, text)
+        result.reply = REPLY_SENT
+
+    def _log_outcome(result: _EventLog, event, event_id: str | None) -> None:
+        source = getattr(event, "source", None)
+        level = (
+            logging.WARNING
+            if result.reply == REPLY_FAILED or result.outcome == OUTCOME_INTERNAL_ERROR
+            else logging.INFO
+        )
+        logger.log(
+            level,
+            "LINE event outcome=%s reply=%s type=%s event=%s user=%s",
+            result.outcome,
+            result.reply,
+            event_type_of(event),
+            # 超過長度上限的 id 不寫進日誌（可能是異常內容）；webhookEventId 是 LINE 產生的 ULID，不含個資
+            event_id if event_id and len(event_id) <= MAX_EVENT_ID_LENGTH else "-",
+            user_log_id(getattr(source, "user_id", None), user_log_key),
+        )
 
     def _process_event(event) -> bool:
-        """冪等檢查、查詢並回覆一個事件（在執行緒池執行）；有回覆時回傳 True。"""
+        """冪等檢查、查詢並回覆一個事件（在執行緒池執行）；Reply API 成功時回傳 True。
+
+        不論從哪裡結束（含例外），finally 都寫剛好一行 outcome。
+        """
+        result = _EventLog()
         event_id = getattr(event, "webhook_event_id", None)
+        try:
+            _handle_event(event, event_id, result)
+        finally:
+            _log_outcome(result, event, event_id)
+        return result.reply == REPLY_SENT
+
+    def _handle_event(event, event_id: str | None, result: _EventLog) -> None:
         if not event_id or len(event_id) > MAX_EVENT_ID_LENGTH:
             logger.warning("LINE webhook：事件沒有可用的 webhookEventId，略過")
-            return False
+            result.outcome = OUTCOME_NO_EVENT_ID
+            return
 
         source = getattr(event, "source", None)
         hashed = user_hash(getattr(source, "user_id", None), user_hash_key)
@@ -420,40 +534,46 @@ def create_line_router(
             started = is_new and event_store.mark_processing(event_id)
         except Exception as exc:  # noqa: BLE001 — 冪等或狀態寫不進去就不查詢，只回固定訊息
             # 已寫入的 received 事件會由清理工作在 5 分鐘後改為 failed
-            logger.warning(
-                "LINE webhook：事件紀錄寫入失敗（%s），不處理此事件", type(exc).__name__
-            )
+            result.outcome = store_failure_outcome(exc)
+            should_log, suppressed = record_failure_log.check()
+            if should_log:
+                logger.warning(
+                    "LINE webhook：事件紀錄寫入失敗（%s），不處理此事件；上一筆之後略過 %d 次",
+                    type(exc).__name__,
+                    suppressed,
+                )
             text = failure_reply(event, exc)
-            if text is None:
-                return False
-            reply_func(event.reply_token, text)
-            return True
+            if text is not None:
+                _send(result, event.reply_token, text)
+            return
         if not is_new:
-            logger.info("LINE webhook：重送事件，略過（event=%s）", event_id)
-            return False
+            result.outcome = OUTCOME_DUPLICATE
+            return
         if not started:
             logger.warning(
                 "LINE webhook：事件狀態未更新（event_state_conflict，event=%s，目標 processing）",
                 event_id,
             )
-            return False
+            result.outcome = OUTCOME_STATE_CONFLICT
+            return
 
         status = STATUS_FAILED
         try:
-            proceed, limited_status, limited_text = _rate_limit(event, hashed)
+            proceed, limited_status, limited_text, limited_outcome = _rate_limit(
+                event, hashed
+            )
             if not proceed:
                 status = limited_status
-                if limited_text is None or not event.reply_token:
-                    return False
-                reply_func(event.reply_token, limited_text)
-                return True
-            text = compose_reply(event, handler)
+                result.outcome = limited_outcome
+                if limited_text is not None and event.reply_token:
+                    _send(result, event.reply_token, limited_text)
+                return
+            text, outcome = compose_reply(event, handler)
             # 走到這裡查詢已經結束；之後不論回覆成功或失敗都算 done
             status = STATUS_DONE
-            if text is None:
-                return False
-            reply_func(event.reply_token, truncate_reply(text))
-            return True
+            result.outcome = outcome
+            if text is not None:
+                _send(result, event.reply_token, truncate_reply(text))
         finally:
             _finish(event_id, status)
 
@@ -489,20 +609,15 @@ def create_line_router(
 
         replied = 0
         for event in events:
-            source = getattr(event, "source", None)
-            logger.info(
-                "LINE webhook：事件 type=%s user=%s",
-                getattr(event, "type", "-"),
-                user_log_id(getattr(source, "user_id", None), user_log_key),
-            )
             try:
                 if await run_in_threadpool(_process_event, event):
                     replied += 1
-            except Exception as exc:  # noqa: BLE001 — 刻意接住所有回覆錯誤，只寫日誌
-                # 回覆失敗（LINE 回 4xx/5xx、網路錯誤）不影響其他事件，也不回 500：
+            except Exception as exc:  # noqa: BLE001 — 刻意接住所有例外，只寫日誌
+                # 回覆失敗（LINE 回 4xx/5xx、網路錯誤）或非預期例外，不影響其他事件，也不回 500：
                 # 回 500 會讓 LINE 重送，而 reply token 已用過或過期，重送只會再失敗。
+                # 是哪一種看同一事件的 outcome 行（reply=failed 或 outcome=internal_error）。
                 logger.warning(
-                    "LINE webhook：回覆失敗（%s，status=%s）",
+                    "LINE webhook：事件處理中斷（%s，status=%s）",
                     type(exc).__name__,
                     getattr(exc, "status", "-"),
                 )

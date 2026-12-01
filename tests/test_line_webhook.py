@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import replace
@@ -698,7 +699,10 @@ def test_duplicate_event_id_in_one_request_replies_once(caplog):
         response = post(make_client(reply=spy), body)
     assert response.status_code == 200
     assert spy.calls == [("rt-a", HELP_TEXT)]
-    assert "重送事件，略過（event=01SAME）" in caplog.text
+    assert outcomes(caplog) == [
+        ("answered", "sent", "01SAME"),
+        ("duplicate", "none", "01SAME"),
+    ]
     assert "事件 2 筆，回覆 1 筆" in caplog.text
 
 
@@ -1197,6 +1201,388 @@ def test_sdk_invalid_signature_error_is_the_v3_class():
     from linebot.v3.exceptions import InvalidSignatureError
 
     assert line_webhook.InvalidSignatureError is InvalidSignatureError
+
+
+# ================================================================ 每事件 outcome（B1a）
+
+OUTCOME_RE = re.compile(
+    r"^LINE event outcome=(\S+) reply=(\S+) type=(\S+) event=(\S+) user=(\S+)$"
+)
+
+
+def outcome_records(caplog):
+    return [r for r in caplog.records if r.getMessage().startswith("LINE event ")]
+
+
+def outcomes(caplog):
+    """[(outcome, reply, event_id), ...]；格式不符時直接失敗。"""
+    result = []
+    for record in outcome_records(caplog):
+        match = OUTCOME_RE.fullmatch(record.getMessage())
+        assert match is not None, record.getMessage()
+        assert match.group(1) in line_webhook.OUTCOMES, match.group(1)
+        assert match.group(2) in {"sent", "failed", "none"}, match.group(2)
+        result.append((match.group(1), match.group(2), match.group(4)))
+    return result
+
+
+def _unavailable_repo():
+    return BrokenRepository(RepositoryUnavailableError("db down"))
+
+
+def _broken_repo():
+    return BrokenRepository(RuntimeError("bug"))
+
+
+def _no_user_text():
+    event = text_event("說明")
+    event["source"] = {"type": "group", "groupId": "C" + "0" * 32}
+    return event
+
+
+# (情境名稱, 事件, make_client 參數, 預期 outcome, 預期 reply)
+OUTCOME_CASES = [
+    ("help", lambda: text_event("說明"), {}, "answered", "sent"),
+    ("search", lambda: text_event("市政府"), {}, "answered", "sent"),
+    ("location", lambda: location_event(), {}, "answered", "sent"),
+    ("sticker", sticker_event, {}, "unsupported", "sent"),
+    ("follow", follow_event, {}, "ignored", "none"),
+    ("unknown-type", lambda: base_event("brand_new"), {}, "ignored", "none"),
+    (
+        "no-event-id",
+        lambda: text_event("說明", event_id="E" * 65),
+        {},
+        "no_event_id",
+        "none",
+    ),
+    (
+        "store-unavailable",
+        lambda: text_event("說明"),
+        {"store": lambda: BrokenStore(record=RepositoryUnavailableError("x"))},
+        "store_unavailable",
+        "sent",
+    ),
+    (
+        "store-error",
+        lambda: text_event("說明"),
+        {"store": lambda: BrokenStore(mark_processing=RuntimeError("x"))},
+        "store_error",
+        "sent",
+    ),
+    (
+        "store-unavailable-follow",
+        follow_event,
+        {"store": lambda: BrokenStore(record=RepositoryUnavailableError("x"))},
+        "store_unavailable",
+        "none",
+    ),
+    (
+        "state-conflict",
+        lambda: text_event("說明"),
+        {"store": lambda: BrokenStore(mark_processing=False)},
+        "state_conflict",
+        "none",
+    ),
+    ("no-user-id", _no_user_text, {}, "no_user_id", "none"),
+    (
+        "limiter-unavailable",
+        lambda: text_event("說明"),
+        {"limiter": lambda: InMemoryRateLimiter(available=False)},
+        "limiter_unavailable",
+        "sent",
+    ),
+    (
+        "query-unavailable",
+        lambda: text_event("市政府"),
+        {"repository": _unavailable_repo},
+        "query_unavailable",
+        "sent",
+    ),
+    (
+        "query-error",
+        lambda: text_event("市政府"),
+        {"repository": _broken_repo},
+        "query_error",
+        "sent",
+    ),
+    (
+        "reply-failed",
+        lambda: text_event("說明"),
+        {
+            "reply": lambda: SpyReply(
+                fail_on={"reply-token-1": ApiException(status=400)}
+            )
+        },
+        "answered",
+        "failed",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "event_factory,client_kwargs,expected_outcome,expected_reply",
+    [case[1:] for case in OUTCOME_CASES],
+    ids=[case[0] for case in OUTCOME_CASES],
+)
+def test_each_path_logs_exactly_one_outcome(
+    event_factory, client_kwargs, expected_outcome, expected_reply, caplog
+):
+    kwargs = {name: factory() for name, factory in client_kwargs.items()}
+    kwargs.setdefault("reply", SpyReply())
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        response = post(make_client(**kwargs), payload(event_factory()))
+    assert response.status_code == 200
+    ((outcome, reply, _),) = outcomes(caplog)
+    assert (outcome, reply) == (expected_outcome, expected_reply)
+
+
+def test_rate_limited_outcomes_and_reply_failure_on_limited_message(caplog):
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        client = make_client(reply=SpyReply(), limiter=InMemoryRateLimiter(limit=1))
+        for event in _texts(3):
+            post(client, payload(event))
+    assert [o[:2] for o in outcomes(caplog)] == [
+        ("answered", "sent"),
+        ("rate_limited", "sent"),
+        ("rate_limited_silent", "none"),
+    ]
+    caplog.clear()
+    spy = SpyReply(fail_on={"rt-1": ApiException(status=400)})
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        client = make_client(reply=spy, limiter=InMemoryRateLimiter(limit=1))
+        for event in _texts(2):
+            post(client, payload(event))
+    # 「太頻繁」的回覆失敗：outcome 仍是 rate_limited，reply=failed
+    assert [o[:2] for o in outcomes(caplog)] == [
+        ("answered", "sent"),
+        ("rate_limited", "failed"),
+    ]
+
+
+def test_unexpected_exception_logs_internal_error_once(monkeypatch, caplog):
+    def boom(event, handler):
+        raise RuntimeError("bug with secret detail")
+
+    monkeypatch.setattr(line_webhook, "compose_reply", boom)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        post(
+            make_client(reply=SpyReply()),
+            payload(text_event("說明", event_id="01BOOM")),
+        )
+    assert outcomes(caplog) == [("internal_error", "none", "01BOOM")]
+    (record,) = outcome_records(caplog)
+    assert record.levelno == logging.WARNING
+    assert "secret detail" not in caplog.text
+
+
+def test_outcome_cases_cover_every_outcome_value():
+    covered = {case[3] for case in OUTCOME_CASES}
+    covered |= {"duplicate", "rate_limited", "rate_limited_silent", "internal_error"}
+    assert covered == line_webhook.OUTCOMES
+
+
+def test_multi_event_webhook_logs_one_outcome_per_event_in_order(caplog):
+    spy = SpyReply(fail_on={"rt-b": RuntimeError("network down")})
+    body = payload(
+        text_event("說明", reply_token="rt-a", event_id="E1"),
+        text_event("說明", reply_token="rt-b", event_id="E2"),
+        follow_event(),
+        text_event("說明", reply_token="rt-dup", event_id="E1"),
+        sticker_event(),
+    )
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        assert post(make_client(reply=spy), body).status_code == 200
+    assert outcomes(caplog) == [
+        ("answered", "sent", "E1"),
+        ("answered", "failed", "E2"),
+        ("ignored", "none", "01EVT3"),
+        ("duplicate", "none", "E1"),
+        ("unsupported", "sent", "01EVT2"),
+    ]
+    assert "事件 5 筆，回覆 2 筆" in caplog.text  # 回覆數＝reply=sent 的數量
+
+
+def test_outcome_levels(caplog):
+    spy = SpyReply(fail_on={"rt-b": ApiException(status=500)})
+    body = payload(
+        text_event("說明", reply_token="rt-a", event_id="E1"),
+        text_event("說明", reply_token="rt-b", event_id="E2"),
+    )
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        post(make_client(reply=spy), body)
+    assert [r.levelno for r in outcome_records(caplog)] == [
+        logging.INFO,
+        logging.WARNING,
+    ]
+
+
+@pytest.mark.parametrize(
+    "body_kind",
+    ["bad-signature", "bad-json", "not-configured", "too-large"],
+)
+def test_request_level_failures_log_no_event_outcome(body_kind, caplog):
+    body = payload(text_event("說明"))
+    with caplog.at_level(logging.DEBUG):
+        if body_kind == "bad-signature":
+            post(make_client(reply=SpyReply()), body, "invalid")
+        elif body_kind == "bad-json":
+            post(make_client(reply=SpyReply()), b"not json")
+        elif body_kind == "not-configured":
+            post(make_client(config=None, reply=SpyReply()), body)
+        else:
+            big = b"x" * (MAX_BODY_BYTES + 1)
+            post(make_client(reply=SpyReply()), big)
+    assert caplog.records  # 有寫請求層級的日誌
+    assert outcome_records(caplog) == []
+
+
+def test_outcome_line_has_no_sensitive_values(caplog):
+    spy = SpyReply(fail_on={"rt-b": ApiException(status=401)})
+    body = payload(
+        text_event("私人訊息內容", reply_token="rt-a", event_id="E1"),
+        text_event("私人訊息內容", reply_token="rt-b", event_id="E2"),
+        location_event(lat=25.0412345, lng=121.5654321),
+    )
+    with caplog.at_level(logging.DEBUG):
+        post(make_client(reply=spy), body)
+    lines = [r.getMessage() for r in outcome_records(caplog)]
+    assert len(lines) == 3
+    forbidden = (
+        USER_ID,
+        user_hash(USER_ID, USER_HASH_KEY),
+        "rt-a",
+        "rt-b",
+        "私人訊息內容",
+        "25.0412345",
+        SECRET,
+        TOKEN,
+    )
+    for line in lines:
+        for value in forbidden:
+            assert value not in line
+        assert f"user={user_log_id(USER_ID, derive_user_log_key(SECRET))}" in line
+
+
+def test_overlong_event_id_is_not_written_to_outcome(caplog):
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        post(
+            make_client(reply=SpyReply()),
+            payload(text_event("說明", event_id="E" * 65)),
+        )
+    assert outcomes(caplog) == [("no_event_id", "none", "-")]
+
+
+def test_rate_limited_info_line_is_replaced_by_outcome(caplog):
+    client = make_client(reply=SpyReply(), limiter=InMemoryRateLimiter(limit=1))
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        for event in _texts(2):
+            post(client, payload(event))
+    # 只有 outcome 行，不再另外寫「使用者超過頻率上限」
+    assert sum("rate_limited" in r.getMessage() for r in caplog.records) == 1
+    assert "超過頻率上限" not in caplog.text
+
+
+# ================================================================ 資料庫寫入失敗警告節流（B1a）
+
+
+def _store_warnings(caplog, text):
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and text in r.getMessage()
+    ]
+
+
+def test_record_failure_warning_is_throttled_but_every_event_is_handled(caplog):
+    ticker = Ticker()
+    spy = SpyReply()
+    repository = RecordingRepository()
+    store = BrokenStore(record=RepositoryUnavailableError("db down"))
+    client = make_client(
+        reply=spy, repository=repository, store=store, monotonic=ticker
+    )
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        for event in _texts(5):
+            post(client, payload(event))
+        ticker.now += 59.9
+        post(client, payload(*_texts(1, start=5)))
+        ticker.now += 0.1
+        post(client, payload(*_texts(1, start=6)))
+    warnings = _store_warnings(caplog, "事件紀錄寫入失敗")
+    assert len(warnings) == 2
+    assert "RepositoryUnavailableError" in warnings[0] and "略過 0 次" in warnings[0]
+    assert "略過 5 次" in warnings[1]
+    # 節流只影響日誌：7 則都回固定訊息、都有 outcome、都不查詢
+    assert [text for _, text in spy.calls] == [UNAVAILABLE_TEXT] * 7
+    assert [o[:2] for o in outcomes(caplog)] == [("store_unavailable", "sent")] * 7
+    assert repository.queries == 0
+
+
+def test_finish_failure_warning_is_throttled_separately(caplog):
+    ticker = Ticker()
+    spy = SpyReply()
+    store = BrokenStore(finish=RepositoryUnavailableError("db down"))
+    client = make_client(reply=spy, store=store, monotonic=ticker)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        for event in _texts(3):
+            post(client, payload(event))
+        ticker.now += 60
+        post(client, payload(*_texts(1, start=3)))
+    warnings = _store_warnings(caplog, "事件狀態寫入失敗")
+    assert len(warnings) == 2
+    assert "略過 0 次" in warnings[0] and "略過 2 次" in warnings[1]
+    assert [text for _, text in spy.calls] == [HELP_TEXT] * 4  # 回覆不受影響
+    assert {store.status_of(f"01RL{i:04d}") for i in range(4)} == {"processing"}
+
+
+def test_record_and_finish_throttles_are_independent(caplog):
+    ticker = Ticker()
+
+    class FlakyStore(BrokenStore):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def record(self, *args):
+            self.calls += 1
+            if self.calls == 2:  # 第 2 則事件紀錄失敗
+                raise RepositoryUnavailableError("x")
+            return super().record(*args)
+
+        def finish(self, *args):
+            raise RepositoryUnavailableError("x")  # 每則結束狀態都失敗
+
+    client = make_client(reply=SpyReply(), store=FlakyStore(), monotonic=ticker)
+    with caplog.at_level(logging.WARNING, logger="line_webhook"):
+        for event in _texts(3):
+            post(client, payload(event))
+    assert len(_store_warnings(caplog, "事件紀錄寫入失敗")) == 1
+    assert len(_store_warnings(caplog, "事件狀態寫入失敗")) == 1
+
+
+def test_throttled_log_is_correct_under_concurrent_calls():
+    ticker = Ticker()
+    log = line_webhook.ThrottledLog(60, ticker)
+    results = []
+    lock = threading.Lock()
+    start = threading.Barrier(8)
+
+    def worker():
+        start.wait()
+        local = [log.check() for _ in range(500)]
+        with lock:
+            results.extend(local)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(results) == 4000
+    assert results.count((True, 0)) == 1  # 只有第一次寫
+    assert results.count((False, 0)) == 3999
+    ticker.now += 60
+    assert log.check() == (True, 3999)  # 略過次數沒有遺失
 
 
 # ================================================================ app_main 掛載

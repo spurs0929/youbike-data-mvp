@@ -28,6 +28,16 @@
   /health 回 200、/ready 回 503；資料庫恢復後連線池在背景重連，/ready 轉回 200。
 - lifespan 結束時 close()，連線全部關閉。
 
+日誌（B1a）：create_production_app() 呼叫 configure_logging()。
+- 只把本專案的 logger（PROJECT_LOGGERS）設成 INFO；root logger 的等級不變（WARNING）。
+- 在 root 加一個輸出到 stderr（systemd 收進 journal）的 handler，過濾規則：
+  專案 logger 的 INFO 以上，或任何 logger 的 WARNING 以上。
+  第三方套件（httpx、urllib3、psycopg、redis 等）的 INFO／DEBUG 不會輸出；
+  它們的 WARNING 以上照常輸出（與原本 Python 預設的 lastResort 行為相同，只是多了格式）。
+- uvicorn 自己的 logger（uvicorn、uvicorn.error）有自己的 handler 且不往上傳，不受影響、不會重複；
+  access log 在 systemd unit 以 --no-access-log 關閉。
+- 重複呼叫不會重複加 handler（以 handler 名稱判斷）。
+
 api.py 不匯入本模組；測試可以只用 InMemoryStationRepository。
 """
 
@@ -35,6 +45,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -68,6 +79,42 @@ POOL_MIN_SIZE = 1
 POOL_MAX_SIZE = 4
 POOL_TIMEOUT_S = 5.0
 APPLICATION_NAME = "youbike-api"  # 顯示在 pg_stat_activity.application_name
+
+# 本專案 API 程序會用到的 logger（各模組以 logging.getLogger(__name__) 建立）
+PROJECT_LOGGERS = (
+    "api",
+    "app_main",
+    "line_commands",
+    "line_store",
+    "line_webhook",
+    "rate_limiter",
+    "repository",
+)
+LOG_HANDLER_NAME = "youbike-api-stderr"
+LOG_FORMAT = "%(levelname)s %(name)s: %(message)s"  # 時間由 journald 加上
+
+
+class _ProjectOrWarningFilter(logging.Filter):
+    """專案 logger 的紀錄全部通過（等級由 logger 本身控制）；其他 logger 只通過 WARNING 以上。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.name in PROJECT_LOGGERS or record.levelno >= logging.WARNING
+
+
+def configure_logging(root: logging.Logger | None = None) -> logging.Handler:
+    """正式環境的日誌設定（見模組說明）。可重複呼叫；回傳 root 上的那個 handler。"""
+    root = logging.getLogger() if root is None else root
+    for name in PROJECT_LOGGERS:
+        logging.getLogger(name).setLevel(logging.INFO)
+    for existing in root.handlers:
+        if existing.get_name() == LOG_HANDLER_NAME:
+            return existing
+    handler = logging.StreamHandler(sys.stderr)
+    handler.set_name(LOG_HANDLER_NAME)
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    handler.addFilter(_ProjectOrWarningFilter())
+    root.addHandler(handler)
+    return handler
 
 
 class MissingConfigError(RuntimeError):
@@ -140,6 +187,7 @@ def create_app_with_pool(
 
 def create_production_app(environ: Mapping[str, str] | None = None) -> FastAPI:
     """正式環境的 app 工廠。缺少 YOUBIKE_DATABASE_URL 時丟 MissingConfigError。"""
+    configure_logging()
     database_url = read_database_url(environ)
     line_config = read_line_config(environ)
     if line_config is None:
