@@ -889,3 +889,94 @@ def test_programming_errors_are_not_swallowed():
     # 參數錯誤（canary、秘密值不合格）屬於呼叫端的程式錯誤，在例外邊界之外直接丟出
     with pytest.raises(ValueError):
         process_reply("x", canary="bad")
+
+
+# ================================================================ B2a 收尾（GPT 複審 P2）
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # 網址後面緊接的 ASCII 標點與英文：當成網址的一部分一起替換（保守設計，見 _URL_RE 說明）
+        ("https://evil.com/path,thanks", "（連結已移除）"),
+        ("www.evil.com,謝謝", "（連結已移除）謝謝"),
+        ("見 https://evil.com/a. 下一句", "見 （連結已移除） 下一句"),
+        # 空白之後的文字、全形標點與中文不受影響
+        ("see https://evil.com/a, then go", "see （連結已移除） then go"),
+        ("https://evil.com/path，謝謝", "（連結已移除），謝謝"),
+        ("evil.com/a;b=c and more", "（連結已移除） and more"),
+    ],
+)
+def test_url_adjacent_ascii_punctuation_policy(text, expected):
+    assert remove_urls(text) == (expected, True)
+
+
+_LONG_WORDS = [
+    "availability",
+    "approximately",
+    "transportation",
+    "recommendations",
+    "neighborhood",
+    "administrative",
+    "infrastructure",
+    "unfortunately",
+    "international",
+    "straightforward",
+    "telecommunications",
+]
+_HYPHENATED = [
+    "real-time",
+    "up-to-date",
+    "well-known",
+    "bike-sharing",
+    "24-hour",
+    "five-minute",
+]
+_NUMBERS = ["500101001", "500101002", "2026-12-01", "14:54", "11/23", "YouBike2.0"]
+_COMMON = [
+    "the",
+    "a",
+    "to",
+    "of",
+    "and",
+    "in",
+    "is",
+    "for",
+    "on",
+    "with",
+    "station",
+    "bikes",
+    "available",
+    "near",
+    "you",
+]
+
+
+def _natural_reply(rng, length):
+    words = []
+    while len(" ".join(words)) < length:
+        r = rng.random()
+        pool = (
+            _LONG_WORDS
+            if r < 0.3
+            else _HYPHENATED
+            if r < 0.45
+            else _NUMBERS
+            if r < 0.6
+            else _COMMON
+        )
+        words.append(rng.choice(pool))
+    return " ".join(words)[:length]
+
+
+def test_long_natural_replies_stay_well_within_decode_budget(decode_spy):
+    # 接近 1,000 字、含英文長單字、連字號單字、站號、日期的正常回覆：不可因解碼預算誤判
+    rng = random.Random(20261201)
+    worst = 0
+    for _ in range(200):
+        decode_spy.clear()
+        result = guard(_natural_reply(rng, rng.choice([800, 950, MAX_REPLY_CHARS])))
+        assert llm_guard.REASON_SCAN_LIMIT not in result.reasons
+        worst = max(worst, len(decode_spy))
+    # process_reply 掃描兩次（原文、清理後），合計仍遠低於單次掃描的上限（實測約 32 次）
+    assert worst < llm_guard.MAX_DECODE_ATTEMPTS // 2
