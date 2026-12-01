@@ -65,7 +65,7 @@ Webhook 事件冪等與狀態（LINE-2b）。
 - 等級：reply=failed 或 outcome=internal_error 為 WARNING，其餘 INFO。
 - 簽章錯誤、格式錯誤、503、413 是請求層級，不寫 outcome 行（沿用原本的 WARNING）。
 - 其他 WARNING 是診斷日誌（例外類型、狀態衝突），與 outcome 行並存。
-- 資料庫寫入失敗（事件紀錄、結束狀態）的警告每類每 60 秒最多一筆，附期間略過的次數
+- 資料庫寫入失敗（record、mark_processing、finish 三類）的警告每類每 60 秒最多一筆，附期間略過的次數
   （ThrottledLog，程序內計數：多個 worker 時各自計算；只影響日誌，不改變處理與回覆）。
 
 注意：
@@ -425,8 +425,12 @@ def create_line_router(
         config is not None and user_hash_key is not None and rate_limiter is not None
     )
     unavailable_log = ThrottledLog(UNAVAILABLE_LOG_INTERVAL_SECONDS, monotonic)
-    # 資料庫寫入失敗的警告：事件紀錄、結束狀態各自計算（固定分類，不以例外訊息或使用者區分）
+    # 資料庫寫入失敗的警告：record（INSERT）、mark_processing（received → processing）、
+    # finish（→ done／failed）三類各自計算（固定分類，不以例外訊息或使用者區分）
     record_failure_log = ThrottledLog(STORE_WARNING_INTERVAL_SECONDS, monotonic)
+    mark_processing_failure_log = ThrottledLog(
+        STORE_WARNING_INTERVAL_SECONDS, monotonic
+    )
     finish_failure_log = ThrottledLog(STORE_WARNING_INTERVAL_SECONDS, monotonic)
 
     def _now() -> float:
@@ -524,6 +528,8 @@ def create_line_router(
 
         source = getattr(event, "source", None)
         hashed = user_hash(getattr(source, "user_id", None), user_hash_key)
+        # 記錄失敗發生在哪一步，只用於診斷日誌；兩步的處理（outcome、回覆、不查詢）相同
+        step = "record"
         try:
             is_new = event_store.record(
                 event_id,
@@ -531,14 +537,22 @@ def create_line_router(
                 event_type_of(event),
                 is_redelivery(event),
             )
+            step = "mark_processing"
             started = is_new and event_store.mark_processing(event_id)
         except Exception as exc:  # noqa: BLE001 — 冪等或狀態寫不進去就不查詢，只回固定訊息
-            # 已寫入的 received 事件會由清理工作在 5 分鐘後改為 failed
+            # record 失敗：事件可能沒有寫入。mark_processing 失敗：事件已寫入，但更新是否生效不確定
+            # （例如連線在 COMMIT 前後中斷）。留在 received 的事件由清理工作在 5 分鐘後改為 failed。
             result.outcome = store_failure_outcome(exc)
-            should_log, suppressed = record_failure_log.check()
+            if step == "record":
+                throttle, message = record_failure_log, "事件紀錄寫入失敗"
+            else:
+                throttle, message = mark_processing_failure_log, "事件狀態更新失敗"
+            should_log, suppressed = throttle.check()
             if should_log:
                 logger.warning(
-                    "LINE webhook：事件紀錄寫入失敗（%s），不處理此事件；上一筆之後略過 %d 次",
+                    "LINE webhook：%s（%s，%s），不處理此事件；上一筆之後略過 %d 次",
+                    message,
+                    step,
                     type(exc).__name__,
                     suppressed,
                 )

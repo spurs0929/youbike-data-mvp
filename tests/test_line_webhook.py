@@ -769,7 +769,10 @@ def test_store_errors_reply_fixed_text_without_querying(method, exc, expected, c
     # 訊息事件回固定訊息；follow 沒有要回覆的內容；都不查詢
     assert spy.calls == [("reply-token-1", expected)]
     assert repository.queries == 0
-    assert f"事件紀錄寫入失敗（{type(exc).__name__}）" in caplog.text
+    message = {"record": "事件紀錄寫入失敗", "mark_processing": "事件狀態更新失敗"}[
+        method
+    ]
+    assert f"{message}（{method}，{type(exc).__name__}）" in caplog.text
     assert "db down" not in caplog.text and "does not exist" not in caplog.text
 
 
@@ -1558,6 +1561,104 @@ def test_record_and_finish_throttles_are_independent(caplog):
             post(client, payload(event))
     assert len(_store_warnings(caplog, "事件紀錄寫入失敗")) == 1
     assert len(_store_warnings(caplog, "事件狀態寫入失敗")) == 1
+
+
+class StepFailingStore(InMemoryLineEventStore):
+    """依事件 id 決定哪一步丟例外：fail={"record": {...}, "mark_processing": {...}, "finish": {...}}。"""
+
+    def __init__(self, **fail):
+        super().__init__(clock=lambda: NOW)
+        self.fail = {name: set(fail.get(name, ())) for name in STORE_STEPS}
+
+    def _check(self, name, event_id):
+        if event_id in self.fail[name]:
+            raise RepositoryUnavailableError("db down")
+
+    def record(self, event_id, *args):
+        self._check("record", event_id)
+        return super().record(event_id, *args)
+
+    def mark_processing(self, event_id):
+        self._check("mark_processing", event_id)
+        return super().mark_processing(event_id)
+
+    def finish(self, event_id, status):
+        self._check("finish", event_id)
+        return super().finish(event_id, status)
+
+
+STORE_STEPS = ("record", "mark_processing", "finish")
+STEP_WARNING = {
+    "record": "事件紀錄寫入失敗（record，",
+    "mark_processing": "事件狀態更新失敗（mark_processing，",
+    "finish": "事件狀態寫入失敗（",
+}
+
+
+def test_record_and_mark_processing_failures_are_told_apart(caplog):
+    spy = SpyReply()
+    repository = RecordingRepository()
+    store = StepFailingStore(record={"01RL0000"}, mark_processing={"01RL0001"})
+    client = make_client(reply=spy, repository=repository, store=store)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        for event in _texts(2):
+            post(client, payload(event))
+    assert len(_store_warnings(caplog, STEP_WARNING["record"])) == 1
+    assert len(_store_warnings(caplog, STEP_WARNING["mark_processing"])) == 1
+    # 原本的語意不變：兩種都回固定訊息、不查詢、outcome 相同
+    assert [text for _, text in spy.calls] == [UNAVAILABLE_TEXT, UNAVAILABLE_TEXT]
+    assert repository.queries == 0
+    assert [o[:2] for o in outcomes(caplog)] == [("store_unavailable", "sent")] * 2
+    assert "01RL0000" not in store.events  # record 失敗：沒有寫入
+    assert "01RL0001" in store.events  # mark_processing 失敗：事件已寫入
+
+
+def test_three_store_throttles_are_independent(caplog):
+    ticker = Ticker()
+    ids = [f"01RL{i:04d}" for i in range(6)]
+    # 每一步各失敗兩次（同一個 60 秒內）：每類各寫 1 筆，第二次被略過
+    store = StepFailingStore(
+        record={ids[0], ids[3]},
+        mark_processing={ids[1], ids[4]},
+        finish={ids[2], ids[5]},
+    )
+    client = make_client(reply=SpyReply(), store=store, monotonic=ticker)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        for event in _texts(6):
+            post(client, payload(event))
+        ticker.now += 60
+        for event in _texts(3, start=6):  # 新的事件 id：都成功，不寫警告
+            post(client, payload(event))
+    for step in STORE_STEPS:
+        warnings = _store_warnings(caplog, STEP_WARNING[step])
+        assert len(warnings) == 1, step
+        assert "略過 0 次" in warnings[0]
+    assert len(outcomes(caplog)) == 9  # 每個事件剛好一筆
+    assert len({o[2] for o in outcomes(caplog)}) == 9
+
+
+def test_store_throttles_report_their_own_suppressed_counts(caplog):
+    ticker = Ticker()
+    ids = [f"01RL{i:04d}" for i in range(8)]
+    store = StepFailingStore(
+        record=set(ids[:3]) | {ids[6]},  # record：3 次，60 秒後再 1 次 → 略過 2 次
+        mark_processing={
+            ids[3],
+            ids[7],
+        },  # mark_processing：1 次，60 秒後再 1 次 → 略過 0 次
+    )
+    client = make_client(reply=SpyReply(), store=store, monotonic=ticker)
+    with caplog.at_level(logging.WARNING, logger="line_webhook"):
+        for event in _texts(6):
+            post(client, payload(event))
+        ticker.now += 60
+        for event in _texts(2, start=6):
+            post(client, payload(event))
+    record = _store_warnings(caplog, STEP_WARNING["record"])
+    marking = _store_warnings(caplog, STEP_WARNING["mark_processing"])
+    assert ["略過 0 次" in w for w in record] == [True, False]
+    assert "略過 2 次" in record[1]
+    assert ["略過 0 次" in w for w in marking] == [True, True]
 
 
 def test_throttled_log_is_correct_under_concurrent_calls():

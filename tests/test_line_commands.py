@@ -503,3 +503,70 @@ def test_reply_still_shows_district():
         "捷運市政府站"
     )
     assert "捷運市政府站（信義區）" in text
+
+
+# ================================================================ 附近查詢標題（B1a-2）
+
+
+@pytest.mark.parametrize(
+    "typed,expected",
+    [
+        ("捷運市政府站（信義區） 約 180 公尺", "捷運市政府站"),
+        ("捷運市政府站（信義區） 約 0 公尺", "捷運市政府站"),  # 0 也是 round() 的結果
+        ("捷運市政府站(3號出口)（信義區） 約 11 公尺", "捷運市政府站(3號出口)"),
+        ("臺大圖書館（臺大公館校區） 約 499 公尺", "臺大圖書館"),
+        # 以下維持原樣
+        ("捷運市政府站（信義區） 約 -1 公尺", "捷運市政府站（信義區） 約 -1 公尺"),
+        ("捷運市政府站（信義區） 約 1.5 公尺", "捷運市政府站（信義區） 約 1.5 公尺"),
+        ("捷運市政府站（信義區） 約 012 公尺", "捷運市政府站（信義區） 約 012 公尺"),
+        (
+            "捷運市政府站（信義區） 約 １８０ 公尺",
+            "捷運市政府站（信義區） 約 １８０ 公尺",
+        ),
+        ("捷運市政府站（信義區）約 180 公尺", "捷運市政府站（信義區）約 180 公尺"),
+        ("捷運市政府站（信義區） 約180公尺", "捷運市政府站（信義區） 約180公尺"),
+        ("捷運市政府站（信義區） 180 公尺", "捷運市政府站（信義區） 180 公尺"),
+        ("捷運市政府站（信義區） 約 180 米", "捷運市政府站（信義區） 約 180 米"),
+        ("市府（板橋區） 約 180 公尺", "市府（板橋區） 約 180 公尺"),  # 未知區域
+        ("捷運市政府站 約 180 公尺", "捷運市政府站 約 180 公尺"),  # 沒有行政區
+        ("臺北市立大學(天母校區) 約 180 公尺", "臺北市立大學(天母校區) 約 180 公尺"),
+        ("仁愛路四段 300 公尺處", "仁愛路四段 300 公尺處"),  # 一般含「公尺」的文字
+        ("（信義區） 約 180 公尺", "（信義區） 約 180 公尺"),  # 去掉會是空字串
+    ],
+)
+def test_strip_nearby_title(typed, expected):
+    assert strip_district_suffix(typed) == expected
+
+
+@pytest.mark.parametrize("distance", [0.0, 0.4, 11.2, 180.0, 333.6, 499.9])
+@pytest.mark.parametrize("district", ["信義區", "臺大公館校區"])
+def test_nearby_title_round_trip(distance, district):
+    target = station(
+        "500101001",
+        "YouBike2.0_捷運市政府站(3號出口)",
+        district=district,
+        distance_m=distance,
+    )
+    title = format_station(target, NOW).split("\n")[0]  # 附近查詢回覆實際顯示的第一行
+    assert title.endswith(f"（{district}） 約 {round(distance)} 公尺")
+    assert strip_district_suffix(title) == "捷運市政府站(3號出口)"
+    stations = [
+        replace(target, distance_m=None),
+        station("500101002", "YouBike2.0_市府轉運站"),
+    ]
+    text = handler(stations).reply_for_text(title)
+    assert "符合「捷運市政府站(3號出口)」的站點" in text
+    assert "市府轉運站" not in text
+
+
+def test_nearby_title_from_location_reply_round_trip():
+    stations = [
+        station("500101001", "YouBike2.0_捷運市政府站", lat=25.0410, lng=121.5654),
+        station("500101002", "YouBike2.0_市府轉運站", lat=25.0412, lng=121.5654),
+    ]
+    reply = handler(stations).reply_for_location(25.0410, 121.5654)
+    first_station_title = reply.split("\n\n")[1].split("\n")[0]
+    assert " 約 " in first_station_title and first_station_title.endswith(" 公尺")
+    text = handler(stations).reply_for_text(first_station_title)
+    assert text.startswith("符合「捷運市政府站」的站點")
+    assert "市府轉運站" not in text
