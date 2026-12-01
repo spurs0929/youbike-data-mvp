@@ -451,3 +451,56 @@ def test_tool_argument_error_messages_do_not_contain_values():
         with pytest.raises(llm_tools.ToolArgumentError) as info:
             llm_tools.parse_arguments(raw, ("keyword",))
         assert marker not in str(info.value)
+
+
+# ================================================================ B2a 修正：轉換與序列化的例外隔離（P2-3）
+
+
+def _fixed(status):
+    return llm_tools._FIXED_CONTENT[status]
+
+
+def test_overflow_in_data_time_returns_fixed_backend_error():
+    far = datetime(9999, 12, 31, 23, 59, tzinfo=timezone.utc)  # 轉成 UTC+8 會溢位
+    repo = SpyRepository([station(info_time=far, slot_time=far)])
+    result = execute_tool("get_station", args(station_id="500101001"), repo)
+    assert result.status == STATUS_BACKEND_ERROR
+    assert result.error_type == "OverflowError"
+    assert result.content == _fixed(STATUS_BACKEND_ERROR)
+    assert payload(result)["stations"] == []
+
+
+class _NotAStation:
+    def __getattr__(self, name):
+        raise AttributeError("secret-detail-in-attribute-error")
+
+
+def test_unexpected_object_from_repository_returns_fixed_backend_error():
+    result = execute_tool(
+        "search_stations", args(keyword="x"), SpyRepository([_NotAStation()])
+    )
+    assert result.status == STATUS_BACKEND_ERROR
+    assert result.error_type == "AttributeError"
+    assert "secret-detail" not in result.content and "secret-detail" not in repr(result)
+
+
+def test_serialization_error_returns_fixed_backend_error(monkeypatch):
+    def broken_dump(_payload):
+        raise ValueError("secret-detail-in-serializer")
+
+    monkeypatch.setattr(llm_tools, "_dump", broken_dump)
+    result = execute_tool(
+        "search_stations", args(keyword="市政府"), SpyRepository([station()])
+    )
+    assert result.status == STATUS_BACKEND_ERROR
+    assert result.error_type == "ValueError"
+    assert result.content == _fixed(
+        STATUS_BACKEND_ERROR
+    )  # 預先產生的固定內容，不受影響
+    assert "secret-detail" not in result.content
+
+
+def test_fixed_contents_are_valid_and_contain_no_stations():
+    for status, content in llm_tools._FIXED_CONTENT.items():
+        data = json.loads(content)
+        assert data["status"] == status and data["stations"] == []

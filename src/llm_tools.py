@@ -262,6 +262,18 @@ def serialize_result(status: str, stations: list[StationStatus] = ()) -> str:
 
 # ---------------------------------------------------------------- 執行
 
+# 不含任何外部資料的固定結果：模組載入時就產生，執行期不會在這裡失敗
+_FIXED_CONTENT = {
+    status: serialize_result(status)
+    for status in (
+        STATUS_UNKNOWN_TOOL,
+        STATUS_INVALID_ARGUMENTS,
+        STATUS_NOT_FOUND,
+        STATUS_BACKEND_UNAVAILABLE,
+        STATUS_BACKEND_ERROR,
+    )
+}
+
 
 @dataclass(frozen=True)
 class ToolResult:
@@ -279,7 +291,7 @@ def execute_tool(
     """驗證並執行一個工具呼叫。驗證失敗或工具不在白名單時不呼叫 Repository。"""
     if not isinstance(name, str) or name not in TOOL_NAMES:
         return ToolResult(
-            "unknown", STATUS_UNKNOWN_TOOL, serialize_result(STATUS_UNKNOWN_TOOL)
+            "unknown", STATUS_UNKNOWN_TOOL, _FIXED_CONTENT[STATUS_UNKNOWN_TOOL]
         )
     runner: Callable[[], list[StationStatus]]
     try:
@@ -298,23 +310,24 @@ def execute_tool(
 
     except ToolArgumentError:
         return ToolResult(
-            name, STATUS_INVALID_ARGUMENTS, serialize_result(STATUS_INVALID_ARGUMENTS)
+            name, STATUS_INVALID_ARGUMENTS, _FIXED_CONTENT[STATUS_INVALID_ARGUMENTS]
         )
+    # 查詢、資料轉換與序列化都在同一個例外邊界內：外部資料異常（例如時間溢位、型別不符）
+    # 一律回固定的 backend_error，不回傳例外訊息（error_type 只有類別名稱，供日誌使用）
     try:
         stations = list(runner())
+        if not stations:
+            return ToolResult(name, STATUS_NOT_FOUND, _FIXED_CONTENT[STATUS_NOT_FOUND])
+        content = serialize_result(STATUS_OK, stations)
     except RepositoryUnavailableError:
         return ToolResult(
-            name,
-            STATUS_BACKEND_UNAVAILABLE,
-            serialize_result(STATUS_BACKEND_UNAVAILABLE),
+            name, STATUS_BACKEND_UNAVAILABLE, _FIXED_CONTENT[STATUS_BACKEND_UNAVAILABLE]
         )
     except Exception as exc:  # noqa: BLE001 — 細節不交給模型，只回例外類別名稱供日誌
         return ToolResult(
             name,
             STATUS_BACKEND_ERROR,
-            serialize_result(STATUS_BACKEND_ERROR),
+            _FIXED_CONTENT[STATUS_BACKEND_ERROR],
             type(exc).__name__,
         )
-    if not stations:
-        return ToolResult(name, STATUS_NOT_FOUND, serialize_result(STATUS_NOT_FOUND))
-    return ToolResult(name, STATUS_OK, serialize_result(STATUS_OK, stations))
+    return ToolResult(name, STATUS_OK, content)

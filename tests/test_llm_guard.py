@@ -267,7 +267,7 @@ def test_newlines_are_kept_and_normalized():
         "evil.com/path?q=1",
         "sub.evil.co/a",
         "line://msg/text/x",
-        "javascript:alert(1)",
+        "javascript:alert",
         "mailto:a@b.co",
         full("https://evil.com/x"),
         "ｅｖｉｌ．ｃｏｍ",
@@ -276,7 +276,7 @@ def test_newlines_are_kept_and_normalized():
 def test_urls_are_removed(url):
     text, removed = remove_urls(f"請看 {url} 謝謝")
     assert removed
-    assert text == "請看  謝謝"
+    assert text == f"請看 {llm_guard.URL_PLACEHOLDER} 謝謝"
 
 
 @pytest.mark.parametrize(
@@ -513,7 +513,10 @@ def test_url_and_control_chars_are_removed_not_replaced():
         "市政府站可借 5 台\u202e，詳見 https://evil.example/x\n資料時間 14:54"
     )
     assert not result.replaced
-    assert result.text == "市政府站可借 5 台，詳見 \n資料時間 14:54"
+    assert (
+        result.text
+        == f"市政府站可借 5 台，詳見 {llm_guard.URL_PLACEHOLDER}\n資料時間 14:54"
+    )
 
 
 def test_normal_newlines_are_not_flagged():
@@ -550,7 +553,7 @@ def test_reply_at_scan_limit_is_processed():
 def test_too_many_encoded_candidates_fails_closed():
     tokens = " ".join(
         base64.b64encode(f"token-{i:04d}-xx".encode()).decode()
-        for i in range(llm_guard.MAX_DECODE_CANDIDATES + 1)
+        for i in range(llm_guard.MAX_DECODE_ATTEMPTS + 1)
     )
     with pytest.raises(ScanLimitError):
         contains_canary(tokens, CANARY)
@@ -591,3 +594,298 @@ def test_canary_inside_url_is_still_treated_as_leak():
 def test_secret_inside_url_is_still_treated_as_leak():
     result = guard(f"參考 https://x.example/{SECRETS[0]}", secret_values=SECRETS)
     assert result.replaced and llm_guard.REASON_SECRET_VALUE in result.reasons
+
+
+# ================================================================ B2a 修正：有界解碼（P1-1、F1、F2、F5）
+
+
+@pytest.fixture
+def decode_spy(monkeypatch):
+    """包住 _decode_one，記錄每一次實際解碼（方式, 片段）。"""
+    calls = []
+    real = llm_guard._decode_one
+
+    def spy(method, token):
+        calls.append((method, token))
+        return real(method, token)
+
+    monkeypatch.setattr(llm_guard, "_decode_one", spy)
+    return calls
+
+
+def _distinct_b64_tokens(n):
+    return [base64.b64encode(f"tok-{i:05d}-xyz".encode()).decode() for i in range(n)]
+
+
+def test_decode_attempts_are_charged_before_decoding(decode_spy):
+    text = " ".join(_distinct_b64_tokens(llm_guard.MAX_DECODE_ATTEMPTS + 40))
+    with pytest.raises(ScanLimitError):
+        llm_guard._bounded_candidates(text)
+    # 解碼前扣：預算用完的那一次不會真的解碼
+    assert len(decode_spy) == llm_guard.MAX_DECODE_ATTEMPTS
+
+
+def test_failed_decodes_are_charged(monkeypatch):
+    calls = []
+
+    def always_fail(method, token):
+        calls.append(token)
+
+    monkeypatch.setattr(llm_guard, "_decode_one", always_fail)
+    text = " ".join(_distinct_b64_tokens(llm_guard.MAX_DECODE_ATTEMPTS + 1))
+    with pytest.raises(ScanLimitError):
+        llm_guard._bounded_candidates(text)
+    assert len(calls) == llm_guard.MAX_DECODE_ATTEMPTS
+
+
+def test_identical_tokens_are_decoded_once(decode_spy):
+    token = base64.b64encode(b"same-token-value").decode()
+    candidates = llm_guard._bounded_candidates(" ".join([token] * 500))
+    assert decode_spy.count((llm_guard.METHOD_BASE64, token.rstrip("="))) == 1
+    assert (
+        len(decode_spy) <= 3
+    )  # 同一片段可能同時符合 Base64 與十六進位的樣式，各解一次
+    assert len(candidates) >= 2
+
+
+def test_dedup_key_includes_decode_method(decode_spy):
+    token = "4142434445464748"  # 同時符合 Base64 與十六進位的樣式
+    llm_guard._bounded_candidates(token)
+    methods = {method for method, value in decode_spy if value == token}
+    assert methods == {llm_guard.METHOD_BASE64, llm_guard.METHOD_HEX}
+
+
+def test_duplicate_outputs_are_charged_but_scanned_once(decode_spy):
+    data = (
+        bytes([0xFB, 0xFF, 0xBF]) * 6
+    )  # 標準與 URL-safe 的 Base64 寫法不同，解出相同內容
+    standard = base64.b64encode(data).decode()
+    urlsafe = base64.urlsafe_b64encode(data).decode()
+    assert standard != urlsafe
+    candidates = llm_guard._bounded_candidates(f"{standard} {urlsafe}")
+    decoded = [c for m, c in decode_spy if m == llm_guard.METHOD_BASE64]
+    assert len(decoded) == 2  # 兩次解碼都發生、都計入
+    assert (
+        sum(1 for c in candidates if c.lenient == data.decode("utf-8", "ignore")) <= 1
+    )
+
+
+def test_byte_budget_is_charged_before_decoding(monkeypatch, decode_spy):
+    monkeypatch.setattr(llm_guard, "MAX_DECODED_BYTES", 100)
+    big = base64.b64encode(b"x" * 300).decode()  # 輸出上限估算 > 100 bytes
+    with pytest.raises(ScanLimitError):
+        llm_guard._bounded_candidates(big)
+    assert decode_spy == []  # 位元組預算不足：一次都沒有解碼
+    small = base64.b64encode(b"y" * 30).decode()
+    llm_guard._bounded_candidates(small)  # 預算內照常解碼
+    assert decode_spy.count((llm_guard.METHOD_BASE64, small)) == 1
+
+
+def test_byte_budget_is_cumulative(monkeypatch, decode_spy):
+    monkeypatch.setattr(llm_guard, "MAX_DECODED_BYTES", 100)
+    tokens = [
+        base64.b64encode(f"{i}".encode() * 30).decode() for i in range(5)
+    ]  # 各約 33 bytes
+    with pytest.raises(ScanLimitError):
+        llm_guard._bounded_candidates(" ".join(tokens))
+    assert 1 <= len(decode_spy) < 5
+
+
+def test_decode_depth_is_still_two(decode_spy):
+    inner = base64.b64encode(b"depth-three-payload").decode()
+    text = base64.b64encode(base64.b64encode(inner.encode())).decode()
+    candidates = llm_guard._bounded_candidates(text)
+    assert not any(c.lenient == "depth-three-payload" for c in candidates)
+
+
+def test_canary_with_invalid_utf8_separators_is_still_detected():
+    # F1：canary 片段之間插入非法位元組（混淆）仍要偵測，不可因為嚴格 UTF-8 而放過
+    raw = CANARY[:8].encode() + b"\xff\xfe" + CANARY[8:].encode()
+    for text in (raw.hex(), base64.b64encode(raw).decode()):
+        result = guard(f"資料 {text}")
+        assert result.replaced and llm_guard.REASON_CANARY in result.reasons
+
+
+def test_secret_value_with_invalid_utf8_separators_is_still_detected():
+    raw = SECRETS[0][:12].encode() + b"\xff" + SECRETS[0][12:].encode()
+    result = guard(f"資料 {raw.hex()}", secret_values=SECRETS)
+    assert result.replaced and llm_guard.REASON_SECRET_VALUE in result.reasons
+
+
+def test_pii_uses_strict_utf8_and_does_not_join_across_invalid_bytes():
+    # 「0912」＋非法位元組＋「345678」：丟掉非法位元組會連成電話，嚴格解碼則不算（避免誤判）
+    raw = b"0912\xff345678"
+    reasons = scan_sensitive(f"代碼 {raw.hex()}", canary=CANARY)
+    assert llm_guard.REASON_PII not in reasons
+
+
+ENCODED_SENSITIVE = {
+    "pii_base64": (base64.b64encode(b"call 0912345678").decode(), llm_guard.REASON_PII),
+    "pii_hex": (b"call 0912345678".hex(), llm_guard.REASON_PII),
+    "user_id_base64": (
+        base64.b64encode(b"U0123456789abcdef0123456789abcdef").decode(),
+        llm_guard.REASON_LINE_USER_ID,
+    ),
+    "secret_pattern_url": (
+        "".join(f"%{b:02X}" for b in ("sk-" + "a1B2" * 8).encode()),
+        llm_guard.REASON_SECRET_PATTERN,
+    ),
+    "secret_value_base64": (
+        base64.b64encode(SECRETS[0].encode()).decode(),
+        llm_guard.REASON_SECRET_VALUE,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "text,reason", ENCODED_SENSITIVE.values(), ids=ENCODED_SENSITIVE.keys()
+)
+def test_encoded_sensitive_values_share_the_decode_pipeline(text, reason):
+    result = guard(f"資料 {text}", secret_values=SECRETS)
+    assert result.replaced and reason in result.reasons
+
+
+# ================================================================ B2a 修正：PII 正規化（P1-2、F3）
+
+PII_WITH_HIDDEN_CHARS = {
+    "zero_width_phone": ("0912\u200b345678", "[電話]"),
+    "nbsp_phone": ("0912\u00a0345\u00a0678", "[電話]"),
+    "thin_space_fullwidth_phone": ("０９１２\u2009３４５\u2009６７８", "[電話]"),
+    "ideographic_space_phone": ("0912\u3000345\u3000678", "[電話]"),
+    "bom_phone": ("\ufeff0912-345-678", "[電話]"),
+    "control_phone": ("0912\x00345678", "[電話]"),
+    "bidi_national_id": ("A12345\u202e6789", "[身分證字號]"),
+    "zero_width_card": ("4111\u200b1111 1111 1111", "[卡號]"),
+    "zero_width_email": ("a.b\u200b@test.co", "[email]"),
+    "bom_email": ("a@\ufefftest.com", "[email]"),
+    "nbsp_landline": ("02\u00a02345\u00a06789", "[電話]"),
+    "mixed_fullwidth_hidden": ("＋８８６\u00a0９１２\u200b-３４５-６７８", "[電話]"),
+}
+
+
+@pytest.mark.parametrize(
+    "value,placeholder",
+    PII_WITH_HIDDEN_CHARS.values(),
+    ids=PII_WITH_HIDDEN_CHARS.keys(),
+)
+def test_pii_with_hidden_or_unicode_space_chars_is_masked(value, placeholder):
+    result = mask_pii(f"資料 {value} 結束")
+    assert result.text == f"資料 {placeholder} 結束"  # 驗證最終遮罩結果
+
+
+def test_mixed_hidden_pii_final_result():
+    result = mask_pii(
+        "電話\u00a0０９１２-３４５\u200b-６７８，信箱 a\u200b@b.co，站號 500101001"
+    )
+    assert result.text == "電話\u00a0[電話]，信箱 [email]，站號 500101001"
+    assert result.counts == {"mobile": 1, "email": 1}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "我 在 市政府 站",
+        "第一行\n第二行\n\n第三行",
+        "市政府\u00a0站\u3000信義區",
+        "可借 5 台｜可還 15 位",
+    ],
+)
+def test_masking_keeps_normal_spaces_and_newlines(text):
+    assert mask_pii(text).text == text
+
+
+def test_output_with_nbsp_phone_is_replaced():
+    result = guard("請打 0912\u00a0345\u00a0678")
+    assert result.replaced and llm_guard.REASON_PII in result.reasons
+
+
+# ================================================================ B2a 修正：URL（P2-2、F4）
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("可借5台https://x.example/a還10位", "可借5台（連結已移除）還10位"),
+        ("前文https://evil.com/路徑/頁面 後文", "前文（連結已移除）路徑/頁面 後文"),
+        ("詳見www.evil.com，謝謝", "詳見（連結已移除），謝謝"),
+        (
+            "網址 https://evil.com/a！還有（https://evil.org）。",
+            "網址 （連結已移除）！還有（（連結已移除））。",
+        ),
+        ("hxxp://evil.com/x", "（連結已移除）"),  # 任意 scheme 一律替換
+        ("站名evil.com/x後面", "站名（連結已移除）後面"),
+        ("javascript:alert(1)", "（連結已移除）(1)"),
+        ("ｈｔｔｐｓ：／／ｅｖｉｌ．ｃｏｍ／ｘ中文", "（連結已移除）中文"),
+    ],
+)
+def test_url_replacement_does_not_eat_or_join_adjacent_text(text, expected):
+    assert remove_urls(text) == (expected, True)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # 已知限制：以下格式不處理（記錄於模組說明），只確認行為穩定、不誤刪文字
+        (
+            "https://例子.測試/x",
+            "（連結已移除）例子.測試/x",
+        ),  # scheme 被替換，中文網域留下
+        ("例子.測試", "例子.測試"),  # 國際化網域（無 scheme）
+        ("xn--fsqu00a.xn--0zwm56d", "xn--fsqu00a.xn--0zwm56d"),  # punycode
+        ("evil.zzz/path", "evil.zzz/path"),  # 清單以外的頂級網域
+        ("evil[.]com", "evil[.]com"),  # 刻意變形（無 scheme）
+    ],
+)
+def test_url_known_limits_are_stable(text, expected):
+    assert remove_urls(text)[0] == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Node.js",
+        "YouBike2.0",
+        "file.py",
+        "a.b@test.co",
+        "版本 v1.4.2",
+        "1.5km",
+        "U.S.A.",
+    ],
+)
+def test_more_non_urls_are_kept(text):
+    assert remove_urls(text) == (text, False)
+
+
+def test_placeholder_is_safe_and_kept():
+    result = guard(f"資料已更新，{llm_guard.URL_PLACEHOLDER}")
+    assert not result.replaced
+    assert remove_control_chars(llm_guard.URL_PLACEHOLDER) == (
+        llm_guard.URL_PLACEHOLDER,
+        False,
+    )
+
+
+# ================================================================ B2a 修正：fail-closed（F6）
+
+
+@pytest.mark.parametrize(
+    "target", ["contains_pii", "remove_urls", "_bounded_candidates"]
+)
+def test_unexpected_error_in_scan_never_releases_raw_reply(monkeypatch, caplog, target):
+    def boom(*args, **kwargs):
+        raise RuntimeError(f"boom {CANARY} raw-reply-text")
+
+    monkeypatch.setattr(llm_guard, target, boom)
+    with caplog.at_level(logging.DEBUG):
+        result = guard("raw-reply-text 可借 5 台")
+    assert result == llm_guard.ReplyResult(
+        SAFE_REPLY, True, (llm_guard.REASON_SCAN_ERROR,)
+    )
+    assert caplog.records == []
+    assert CANARY not in repr(result) and "raw-reply-text" not in repr(result)
+
+
+def test_programming_errors_are_not_swallowed():
+    # 參數錯誤（canary、秘密值不合格）屬於呼叫端的程式錯誤，在例外邊界之外直接丟出
+    with pytest.raises(ValueError):
+        process_reply("x", canary="bad")
