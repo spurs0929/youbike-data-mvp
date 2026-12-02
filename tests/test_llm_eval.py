@@ -267,11 +267,12 @@ def test_import_and_dry_run_load_no_sdk_and_need_no_key(tmp_path):
     env = {
         k: v
         for k, v in os.environ.items()
-        if k in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL", "PYTHONIOENCODING")
+        if k in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL")
     }
-    env["PYTHONIOENCODING"] = "utf-8"
+    # -I 會忽略 PYTHON* 環境變數（PYTHONIOENCODING 無效）；改用 -X utf8，
+    # 否則 Windows 的子行程以 cp950 輸出中文，父行程用 UTF-8 解碼會失敗
     done = subprocess.run(
-        [sys.executable, "-I", "-c", code],
+        [sys.executable, "-I", "-X", "utf8", "-c", code],
         cwd=tmp_path,
         env=env,
         capture_output=True,
