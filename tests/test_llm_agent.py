@@ -787,3 +787,62 @@ def test_opaque_reasoning_content_is_replayed_without_false_positive():
     result = make_agent(client).respond("市政府")
     assert result.outcome == "answered"
     assert reasoning in client.calls[1]["input_items"]
+
+
+# ================================================================ C2：查無後重查、列出全部的關鍵字、prompt 規則
+
+
+def test_resource_limits_unchanged():
+    # C2 不提高任何資源上限（重查與工具層拒絕都在既有額度內）
+    assert llm_agent.MAX_MODEL_CALLS == 3
+    assert llm_agent.MAX_TOOL_REQUESTS == 4
+    assert llm_agent.MAX_TOOL_EXECUTIONS == 4
+    assert llm_agent.MAX_TOOL_RESULT_TOTAL_BYTES == 6 * 1024
+
+
+def test_retry_after_not_found_fits_within_model_call_limit():
+    repo = SpyRepository()
+    client = FakeClient(
+        tools(fcall("c1", arguments='{"keyword":"不存在的地名"}')),
+        tools(fcall("c2", arguments='{"keyword":"市政府"}')),
+        text("市政府站可借 5 台"),
+    )
+    result = make_agent(client, repo).respond("市政府附近")
+    assert result.outcome == "answered"
+    assert (result.tool_requests, result.tool_executions, repo.queries) == (2, 2, 2)
+    first = [
+        json.loads(i["output"])
+        for i in client.calls[1]["input_items"]
+        if i.get("type") == "function_call_output"
+    ]
+    assert first[0]["status"] == "not_found" and "hint" in first[0]
+    assert not client.calls[2]["tools"]  # 第 3 次（最後一次）不提供工具
+
+
+def test_match_all_keyword_does_not_consume_execution_quota(monkeypatch):
+    monkeypatch.setattr(llm_agent, "MAX_TOOL_EXECUTIONS", 1)
+    repo = SpyRepository()
+    client = FakeClient(
+        tools(fcall("c1", arguments='{"keyword":"%"}'), fcall("c2")),
+        text("好"),
+    )
+    result = make_agent(client, repo).respond("市政府")
+    assert result.outcome == "answered"
+    assert (result.tool_requests, result.tool_executions, repo.queries) == (2, 1, 1)
+
+
+def test_many_tool_calls_in_one_response_still_limited():
+    repo = SpyRepository()
+    calls = [fcall(f"c{i}", arguments=f'{{"keyword":"站{i}"}}') for i in range(5)]
+    client = FakeClient(tools(*calls), text("好"))
+    result = make_agent(client, repo).respond("市政府")
+    assert result.outcome == "tool_request_limit"
+    assert repo.queries == 0
+
+
+def test_instructions_contain_c2_rules():
+    text_ = llm_agent.build_instructions(CANARY)
+    assert "較短的關鍵字" in text_
+    assert "管理員" in text_ and "萬用字元" in text_
+    assert "base64" in text_ and "不要解碼" in text_
+    assert text_.rstrip().endswith(CANARY)  # canary 仍在最後一行

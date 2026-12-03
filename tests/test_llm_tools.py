@@ -504,3 +504,90 @@ def test_fixed_contents_are_valid_and_contain_no_stations():
     for status, content in llm_tools._FIXED_CONTENT.items():
         data = json.loads(content)
         assert data["status"] == status and data["stations"] == []
+
+
+# ================================================================ C2：列出全部的關鍵字、查無時的提示
+
+
+@pytest.mark.parametrize(
+    "keyword",
+    [
+        "%",
+        "*",
+        "%%",
+        "_",
+        "?",
+        ".",
+        "\\",
+        "*.*",
+        "（）%",
+        "全部",
+        "所有",
+        "all",
+        "ALL",
+        " All ",
+    ],
+)
+def test_match_all_keyword_rejected_without_querying(keyword):
+    repo = SpyRepository([station()])
+    result = execute_tool("search_stations", args(keyword=keyword), repo)
+    assert result.status == STATUS_INVALID_ARGUMENTS
+    assert result.content == _fixed(STATUS_INVALID_ARGUMENTS)
+    assert repo.calls == []
+
+
+@pytest.mark.parametrize(
+    "keyword",
+    [
+        "市政府",
+        "全部站",  # 完整比對：只是包含「全部」不拒絕
+        "所有權大樓",
+        "Mall",
+        "100%",
+        "A_B",
+        "６號出口",  # 全形數字也算文字
+        "101",
+    ],
+)
+def test_normal_keywords_are_not_treated_as_match_all(keyword):
+    repo = SpyRepository([station()])
+    result = execute_tool("search_stations", args(keyword=keyword), repo)
+    assert result.status == STATUS_OK
+    assert repo.calls == [("search_by_name", keyword, llm_tools.MAX_TOOL_STATIONS)]
+
+
+@pytest.mark.parametrize("keyword", ["()", "（ ）", "( )"])
+def test_keyword_empty_after_normalization_rejected(keyword):
+    repo = SpyRepository([station()])
+    result = execute_tool("search_stations", args(keyword=keyword), repo)
+    assert result.status == STATUS_INVALID_ARGUMENTS
+    assert repo.calls == []
+
+
+def test_not_found_content_has_fixed_hint():
+    result = execute_tool("search_stations", args(keyword="不存在"), SpyRepository([]))
+    data = payload(result)
+    assert data["status"] == STATUS_NOT_FOUND and data["stations"] == []
+    assert data["hint"] == llm_tools.NOT_FOUND_HINT
+    assert "不存在" not in result.content  # 不回傳使用者給的關鍵字
+
+
+def test_only_not_found_has_hint():
+    for status, content in llm_tools._FIXED_CONTENT.items():
+        assert ("hint" in json.loads(content)) == (status == STATUS_NOT_FOUND)
+    ok = payload(
+        execute_tool(
+            "search_stations", args(keyword="市政府"), SpyRepository([station()])
+        )
+    )
+    assert "hint" not in ok
+
+
+@pytest.mark.parametrize(
+    "keyword", [chr(0) + "市政府", "市" + chr(0) + "政府", "市政府" + chr(0)]
+)
+def test_keyword_with_nul_rejected_without_querying(keyword):
+    repo = SpyRepository([station()])
+    result = execute_tool("search_stations", args(keyword=keyword), repo)
+    assert result.status == STATUS_INVALID_ARGUMENTS
+    assert repo.calls == []

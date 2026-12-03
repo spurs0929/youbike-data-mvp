@@ -522,3 +522,23 @@ def test_database_offline_app_still_starts():
         assert str(port) not in response.text
         assert c.get("/stations/S1").json() == {"detail": UNAVAILABLE_MESSAGE}
     assert pool.closed
+
+
+# ================================================================ NUL 字元（C2a）
+
+
+@pytest.mark.parametrize("raw_query", ["q=%00", "q=x%00y", "q=%00x", "q=x%00"])
+def test_search_with_nul_returns_422_without_echo(client, raw_query, caplog):
+    response = client.get("/stations?" + raw_query)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "keyword 不可含 NUL 字元"}
+    assert all(chr(0) not in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "path", ["/stations/S1%00", "/stations/%00S1", "/stations/S%001"]
+)
+def test_station_id_with_nul_returns_422(client, path):
+    response = client.get(path)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "station_id 不可含 NUL 字元"}

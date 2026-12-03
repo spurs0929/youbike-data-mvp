@@ -570,3 +570,10 @@ def test_nearby_title_from_location_reply_round_trip():
     text = handler(stations).reply_for_text(first_station_title)
     assert text.startswith("符合「捷運市政府站」的站點")
     assert "市府轉運站" not in text
+
+
+@pytest.mark.parametrize(
+    "text", [chr(0) + "市政府", "市" + chr(0) + "政府", "市政府" + chr(0)]
+)
+def test_text_with_nul_shows_help(text):
+    assert handler([station("1")]).reply_for_text(text) == HELP_TEXT

@@ -16,6 +16,7 @@
   （例如 stale）時照樣回傳並附 invalid_reason，同樣不改用較舊的有效快照。
 
 參數錯誤一律在查詢資料庫之前丟出 InvalidQueryError（ValueError 子類別），
+包括 PostgreSQL 文字欄位無法存放的 NUL 字元（不靠捕捉資料庫的 DataError 轉換），
 由 API 層轉為 HTTP 422；超過上限的參數不會被自動截斷。資料庫連線失敗（借不到連線、
 連線中斷）轉為 RepositoryUnavailableError，由 API 層轉為 HTTP 503。查無資料時，
 單站查詢回傳 None，列表查詢回傳空 list。所有使用者輸入都以參數綁定傳給 SQL。
@@ -39,6 +40,18 @@ DEFAULT_RADIUS_M = 500.0
 MAX_KEYWORD_LENGTH = 50  # 去除前後空白後的字元數
 MAX_STATION_ID_LENGTH = 32
 EARTH_RADIUS_M = 6_371_008.8  # 地球平均半徑；方框預篩與 haversine 使用同一個值
+
+# PostgreSQL 的 text 不能存放 NUL：在進入資料庫之前就拒絕，Mock 與 PostgreSQL 行為一致。
+# 錯誤訊息固定，不含使用者輸入。
+NUL = chr(0)
+
+# 站名比對時忽略的字元：半形與全形括號、空白類字元（含不換行空白、全形空白）。
+# 明列字元而不用 \s 或 [:space:]，讓 Python 與 PostgreSQL 的結果不受 locale 影響。
+NAME_IGNORED_CHARS = "()（） \t\n\v\f\r" + chr(0xA0) + chr(0x3000)
+# 站名比對時統一寫法：「台」一律視為「臺」
+NAME_UNIFY_FROM = "台"
+NAME_UNIFY_TO = "臺"
+_NAME_TRANSLATION = str.maketrans(NAME_UNIFY_FROM, NAME_UNIFY_TO, NAME_IGNORED_CHARS)
 
 # 方框預篩額外放寬的角度（度），避免浮點誤差把剛好在半徑上的站排除；
 # 最終是否在半徑內一律以 haversine 判斷。
@@ -96,7 +109,10 @@ class StationRepository(Protocol):
     def search_by_name(
         self, keyword: str, limit: int = DEFAULT_LIMIT
     ) -> list[StationStatus]:
-        """站名包含 keyword（不分大小寫）的站，依站名、站號排序（以 Unicode 碼位比較）。"""
+        """站名包含 keyword（不分大小寫）的站，依站名、站號排序（以 Unicode 碼位比較）。
+
+        比對前站名與 keyword 都以 normalize_name 正規化（忽略括號與空白、台／臺視為相同）。
+        """
         ...
 
     def find_nearby(
@@ -148,19 +164,26 @@ def validate_radius(radius_m) -> float:
 
 
 def validate_keyword(keyword) -> str:
+    """回傳去除前後空白的關鍵字（不做正規化）。正規化後為空（只有括號或空白）也不合法。"""
     if not isinstance(keyword, str):
         raise InvalidQueryError("keyword 必須是字串")
+    if NUL in keyword:
+        raise InvalidQueryError("keyword 不可含 NUL 字元")
     text = keyword.strip()
     if not text:
         raise InvalidQueryError("keyword 不可為空白")
     if len(text) > MAX_KEYWORD_LENGTH:
         raise InvalidQueryError(f"keyword 不可超過 {MAX_KEYWORD_LENGTH} 字")
+    if not normalize_name(text):
+        raise InvalidQueryError("keyword 不可只有括號或空白")
     return text
 
 
 def validate_station_id(station_id) -> str:
     if not isinstance(station_id, str):
         raise InvalidQueryError("station_id 必須是字串")
+    if NUL in station_id:
+        raise InvalidQueryError("station_id 不可含 NUL 字元")
     text = station_id.strip()
     if not text:
         raise InvalidQueryError("station_id 不可為空白")
@@ -170,6 +193,15 @@ def validate_station_id(station_id) -> str:
 
 
 # ---------------------------------------------------------------- 計算
+
+
+def normalize_name(text: str) -> str:
+    """站名比對用的正規化：「台」改為「臺」，刪除 NAME_IGNORED_CHARS。
+
+    站名與關鍵字兩邊都套用（PostgreSQL 版以 translate() 套用同一組字元），
+    只用於比對；資料庫裡的站名、回傳與排序都用原始站名。
+    """
+    return text.translate(_NAME_TRANSLATION)
 
 
 def escape_like(text: str) -> str:
@@ -245,7 +277,12 @@ WHERE snap.fetched_at >= %(cutoff)s
 """
 
 _WHERE_ID = "s.station_id = %(station_id)s"
-_WHERE_NAME = "s.station_name ILIKE %(pattern)s ESCAPE '\\'"
+# 站名先以 translate() 正規化再比對（與 normalize_name 相同：to 只有一個字元，
+# from 的第 1 個字元對應到它，其餘字元刪除）；pattern 是正規化後再 escape 的關鍵字。
+_WHERE_NAME = (
+    "translate(s.station_name, %(name_from)s, %(name_to)s)"
+    " ILIKE %(pattern)s ESCAPE '\\'"
+)
 _WHERE_LAT = "s.latitude BETWEEN %(lat_min)s AND %(lat_max)s"
 _WHERE_LNG_ANY = "s.longitude IS NOT NULL"
 _WHERE_LNG = "s.longitude BETWEEN %(lng_min)s AND %(lng_max)s"
@@ -308,7 +345,12 @@ class PostgresStationRepository:
         limit = validate_limit(limit)
         rows = self._query(
             _WHERE_NAME,
-            {"pattern": f"%{escape_like(text)}%", "limit": limit},
+            {
+                "pattern": f"%{escape_like(normalize_name(text))}%",
+                "name_from": NAME_UNIFY_FROM + NAME_IGNORED_CHARS,
+                "name_to": NAME_UNIFY_TO,
+                "limit": limit,
+            },
             # COLLATE "C"：依 UTF-8 位元組（＝Unicode 碼位）比較，與 Python 的 str 排序一致，
             # 不受資料庫 collation 影響；否則本機（Windows）與 VM 的中文站名順序可能不同，
             # 有筆數上限時連回傳哪些站都會不同。
@@ -441,7 +483,8 @@ class InMemoryStationRepository:
 
     傳入的每筆 StationStatus 視為該站「已通過 30 分鐘視窗的最新快照」，
     因此不再判斷視窗。參數驗證、搜尋與距離規則和 PostgreSQL 實作共用同一套函式：
-    - 站名搜尋：不分大小寫的子字串比對，%、_、\\ 都是一般文字；依站名、站號排序
+    - 站名搜尋：兩邊以 normalize_name 正規化後，不分大小寫的子字串比對，
+      %、_、\\ 都是一般文字；依原始站名、站號排序
       （以 Unicode 碼位比較，與 PostgreSQL 版的 COLLATE "C" 一致）。
     - 附近查詢：haversine 距離 <= 半徑；依距離、站號排序；沒有座標的站不回傳。
 
@@ -463,12 +506,13 @@ class InMemoryStationRepository:
     def search_by_name(
         self, keyword: str, limit: int = DEFAULT_LIMIT
     ) -> list[StationStatus]:
-        text = validate_keyword(keyword).casefold()
+        text = normalize_name(validate_keyword(keyword)).casefold()
         limit = validate_limit(limit)
         found = [
             s
             for s in self._stations.values()
-            if s.station_name is not None and text in s.station_name.casefold()
+            if s.station_name is not None
+            and text in normalize_name(s.station_name).casefold()
         ]
         found.sort(key=lambda s: (s.station_name, s.station_id))
         return found[:limit]

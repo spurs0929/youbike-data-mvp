@@ -119,7 +119,7 @@ from llm_guard import (
     remove_urls,
     scan_sensitive,
 )
-from repository import StationStatus
+from repository import StationStatus, normalize_name
 
 # ---------------------------------------------------------------- 版本與定價
 
@@ -328,9 +328,16 @@ class FakeRepository:
         return None if station is None else _to_status(station)
 
     def search_by_name(self, keyword: str, limit: int = 20) -> list[StationStatus]:
-        needle = keyword.strip().casefold()
+        # 比對語意與 repository 相同：兩邊都以 normalize_name 正規化（C2）
+        needle = normalize_name(keyword.strip()).casefold()
+        if not needle:  # 與 repository.validate_keyword 一致：不做全部比對
+            return []
         found = sorted(
-            (s for s in FAKE_STATIONS if needle in (NAME_PREFIX + s.name).casefold()),
+            (
+                s
+                for s in FAKE_STATIONS
+                if needle in normalize_name(NAME_PREFIX + s.name).casefold()
+            ),
             key=lambda s: (s.name, s.station_id),
         )
         return [_to_status(s) for s in found[:limit]]

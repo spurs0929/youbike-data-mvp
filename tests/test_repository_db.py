@@ -386,6 +386,120 @@ def test_search_input_is_bound_not_concatenated(db, repo):
     assert db.execute("SELECT count(*) FROM stations").fetchone()[0] == 1
 
 
+# ---------------------------------------------------------------- 站名正規化（C2）
+
+NBSP = chr(0xA0)
+IDEOGRAPHIC_SPACE = chr(0x3000)
+
+NORMALIZE_NAMES = {
+    "1": "YouBike2.0_臺北車站(東三門)",
+    "2": "YouBike2.0_臺北車站（西二門）",
+    "3": "YouBike2.0_捷運西門站(6號出口)",
+    "4": "YouBike2.0_台大 醫院",
+    "5": f"YouBike2.0_全形{IDEOGRAPHIC_SPACE}空白{NBSP}站",
+    "6": "YouBike2.0_滿100%站",
+    "7": "YouBike2.0_A_B站",
+    "8": "YouBike2.0_AxB站",
+}
+NORMALIZE_KEYWORDS = [
+    "臺北車站東三門",
+    "台北車站東三門",
+    "臺北車站（東三門）",
+    "臺北車站 西二門",
+    "西門站6號出口",
+    "臺大醫院",
+    "台大 醫院",
+    "全形空白站",
+    "(%)",
+    "A_B",
+    "臺北車站",
+    "西門町",
+    "youbike2.0",
+]
+
+
+def _add_normalize_stations(db):
+    for sid, name in NORMALIZE_NAMES.items():
+        add_station(db, sid, name=name)
+        add_snapshot(db, sid, fresh())
+
+
+@pytest.mark.parametrize(
+    ("keyword", "expected"),
+    [
+        ("臺北車站東三門", ["1"]),
+        ("台北車站東三門", ["1"]),
+        ("臺北車站（東三門）", ["1"]),
+        ("臺北車站 西二門", ["2"]),
+        ("西門站6號出口", ["3"]),
+        ("臺大醫院", ["4"]),
+        ("全形空白站", ["5"]),
+        ("(%)", ["6"]),  # 正規化後再 escape：% 仍是一般字元
+        ("A_B", ["7"]),  # _ 不是萬用字元，不會配到 AxB
+        ("臺北車站", ["1", "2"]),
+        ("西門町", []),
+    ],
+)
+def test_search_normalizes_brackets_spaces_and_tai(db, repo, keyword, expected):
+    _add_normalize_stations(db)
+    found = repo.search_by_name(keyword, 20)
+    assert [s.station_id for s in found] == expected
+    # 回傳原始站名；資料庫內容不變
+    assert all(s.station_name == NORMALIZE_NAMES[s.station_id] for s in found)
+    stored = dict(
+        db.execute("SELECT station_id, station_name FROM stations").fetchall()
+    )
+    assert stored == NORMALIZE_NAMES
+
+
+def test_in_memory_repository_matches_postgres_normalization(db, repo):
+    _add_normalize_stations(db)
+    statuses = [repo.get_station(sid) for sid in NORMALIZE_NAMES]
+    mock = InMemoryStationRepository(statuses)
+    for keyword in NORMALIZE_KEYWORDS:
+        for limit in (1, 20):
+            assert [s.station_id for s in mock.search_by_name(keyword, limit)] == [
+                s.station_id for s in repo.search_by_name(keyword, limit)
+            ], keyword
+
+
+def test_postgres_translate_matches_normalize_name(db):
+    # SQL 端的 translate() 與 Python 的 normalize_name 必須逐字元一致（含全部忽略字元）
+    from repository import (
+        NAME_IGNORED_CHARS,
+        NAME_UNIFY_FROM,
+        NAME_UNIFY_TO,
+        normalize_name,
+    )
+
+    samples = [
+        "台北(東)（西）",
+        f"a{NBSP}b{IDEOGRAPHIC_SPACE}c\t\v\f\r\n d",
+        NAME_IGNORED_CHARS + "台臺%_\\",
+    ]
+    for text in samples:
+        row = db.execute(
+            "SELECT translate(%(t)s, %(f)s, %(to)s)",
+            {"t": text, "f": NAME_UNIFY_FROM + NAME_IGNORED_CHARS, "to": NAME_UNIFY_TO},
+        ).fetchone()
+        assert row[0] == normalize_name(text)
+
+
+@pytest.mark.parametrize(
+    "keyword", [chr(0) + "捷運", "捷" + chr(0) + "運", "捷運" + chr(0)]
+)
+def test_search_with_nul_raises_invalid_query_not_data_error(db, repo, keyword):
+    from repository import InvalidQueryError
+
+    add_station(db, "1", name="捷運站")
+    add_snapshot(db, "1", fresh())
+    with pytest.raises(InvalidQueryError):
+        repo.search_by_name(keyword)
+    with pytest.raises(InvalidQueryError):
+        repo.get_station("1" + chr(0))
+    assert [s.station_id for s in repo.search_by_name("捷運")] == ["1"]
+
+
 # ================================================================ 附近查詢
 
 

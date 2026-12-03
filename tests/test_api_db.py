@@ -456,3 +456,24 @@ def test_ready_goes_503_while_database_offline_and_200_after_recovery(
         assert wait_for(lambda: states(admin, app_name) == [])
     finally:
         proxy.stop()
+
+
+# ---------------------------------------------------------------------------
+# NUL 字元（C2a）：在進入 PostgreSQL 之前拒絕，回 422，不是 500
+# ---------------------------------------------------------------------------
+
+
+def test_nul_rejected_before_postgres(schema, app_name, caplog):
+    pool = make_pool(pool_conninfo(schema), app_name)
+    app = app_main.create_app_with_pool(pool, clock=lambda: NOW)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for raw_query in ["q=%00", "q=x%00y", "q=%00x", "q=x%00"]:
+            response = client.get("/stations?" + raw_query)
+            assert response.status_code == 422, raw_query
+            assert response.json() == {"detail": "keyword 不可含 NUL 字元"}
+        response = client.get("/stations/S1%00")
+        assert response.status_code == 422
+        # 合法查詢不受影響
+        assert client.get("/stations", params={"q": "台北101"}).json()["count"] == 1
+    assert all(chr(0) not in r.getMessage() for r in caplog.records)
+    assert not any("DataError" in r.getMessage() for r in caplog.records)
