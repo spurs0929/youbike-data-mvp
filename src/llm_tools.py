@@ -37,6 +37,7 @@ from repository import (
     RepositoryUnavailableError,
     StationRepository,
     StationStatus,
+    normalize_name,
     validate_keyword,
     validate_station_id,
 )
@@ -162,8 +163,12 @@ def _has_control_chars(text: str) -> bool:
 
 
 def is_match_all_keyword(keyword: str) -> bool:
-    """關鍵字是否等同「列出全部」：沒有任何文字或數字（只有符號），或整個等於 SEARCH_ALL_WORDS。"""
-    text = keyword.strip()
+    """關鍵字是否等同「列出全部」：沒有任何文字或數字（只有符號），或整個等於 SEARCH_ALL_WORDS。
+
+    先套用與 Repository 比對相同的 normalize_name()（括號、空白類字元），
+    讓「全 部」「（全部）」這類寫法和 Repository 實際比對的字串得到相同的判斷。仍是完整相等比對。
+    """
+    text = normalize_name(keyword.strip())
     if not any(ch.isalnum() for ch in text):
         return True
     return text.casefold() in SEARCH_ALL_WORDS

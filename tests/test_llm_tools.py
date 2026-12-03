@@ -526,6 +526,14 @@ def test_fixed_contents_are_valid_and_contain_no_stations():
         "all",
         "ALL",
         " All ",
+        # 與 Repository 相同的正規化（括號、空白類字元）之後才判斷
+        "全 部",
+        "（全部）",
+        "(全部)",
+        "( 全部 )",
+        "A L L",
+        "a l l",
+        "所　有",
     ],
 )
 def test_match_all_keyword_rejected_without_querying(keyword):
@@ -547,6 +555,14 @@ def test_match_all_keyword_rejected_without_querying(keyword):
         "A_B",
         "６號出口",  # 全形數字也算文字
         "101",
+        # 正規化之後不等於「全部／所有／all」的仍是一般查詢
+        "全 部站",
+        "（全部）站",
+        "所有 權大樓",
+        "A L L E Y",
+        "臺北 車站",
+        "台大醫院",
+        "捷運西門站(6號出口)",
     ],
 )
 def test_normal_keywords_are_not_treated_as_match_all(keyword):

@@ -831,6 +831,23 @@ def test_match_all_keyword_does_not_consume_execution_quota(monkeypatch):
     assert (result.tool_requests, result.tool_executions, repo.queries) == (2, 1, 1)
 
 
+@pytest.mark.parametrize("keyword", ["（全部）", "A L L"])
+def test_normalized_match_all_keyword_counts_request_but_not_execution(
+    monkeypatch, keyword
+):
+    monkeypatch.setattr(llm_agent, "MAX_TOOL_EXECUTIONS", 1)
+    repo = SpyRepository()
+    arguments = json.dumps({"keyword": keyword}, ensure_ascii=False)
+    client = FakeClient(
+        tools(fcall("c1", arguments=arguments), fcall("c2")),
+        text("好"),
+    )
+    result = make_agent(client, repo).respond("市政府")
+    assert result.outcome == "answered"
+    # 被拒絕的請求計入工具請求次數，但不執行、不查詢 Repository
+    assert (result.tool_requests, result.tool_executions, repo.queries) == (2, 1, 1)
+
+
 def test_many_tool_calls_in_one_response_still_limited():
     repo = SpyRepository()
     calls = [fcall(f"c{i}", arguments=f'{{"keyword":"站{i}"}}') for i in range(5)]
