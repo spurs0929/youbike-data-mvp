@@ -654,8 +654,8 @@ def test_quota_counts_up_to_user_limit_then_rolls_back(conn):
 
 
 def test_quota_global_limit_blocks_other_users_without_creating_rows(conn):
-    assert _consume_in_savepoint(conn, DAY, HASH_A, 1, 5) == (1, 1)
-    assert _consume_in_savepoint(conn, DAY, HASH_B, 1, 5) == "global"
+    assert _consume_in_savepoint(conn, DAY, HASH_A, 1, 1) == (1, 1)
+    assert _consume_in_savepoint(conn, DAY, HASH_B, 1, 1) == "global"
     assert usage(conn, DAY, HASH_B) == (1, None)  # 全站已滿：B 的個人列也沒有建立
 
 
@@ -734,8 +734,8 @@ def test_concurrent_last_global_quota_only_one_wins(connect, cleanup):
 
     holder_result, waiter_result = _race(
         connect,
-        lambda c: take_quota(c, day, HASH_A, global_limit=5, user_limit=10),
-        lambda c: consume_quota(c, day, HASH_B, global_limit=5, user_limit=10),
+        lambda c: take_quota(c, day, HASH_A, global_limit=5, user_limit=5),
+        lambda c: consume_quota(c, day, HASH_B, global_limit=5, user_limit=5),
     )
     assert holder_result == (5, 1)
     assert waiter_result == ("global", None, None)
@@ -991,8 +991,8 @@ def test_pooled_consume_quota_global_exhausted_creates_no_user_row(
 ):
     store = PooledLineEventStore(readonly_pool)
     day = _unique_day(cleanup)
-    assert store.consume_quota(day, HASH_A, global_limit=1, user_limit=5).allowed
-    assert store.consume_quota(day, HASH_B, 1, 5).status == "global"
+    assert store.consume_quota(day, HASH_A, global_limit=1, user_limit=1).allowed
+    assert store.consume_quota(day, HASH_B, 1, 1).status == "global"
     with psycopg.connect(DB_URL, autocommit=True) as c:
         c.execute(f'SET search_path TO "{schema}"')
         assert usage(c, day, HASH_B) == (1, None)
@@ -1033,10 +1033,41 @@ def test_pooled_consume_quota_concurrent_never_exceeds_limit(schema, cleanup):
         assert usage(c, day, HASH_A) == (3, 3)
 
 
-@pytest.mark.parametrize(
-    "user_hash, global_limit, user_limit",
-    [("", 1, 1), (None, 1, 1), (HASH_A, -1, 1), (HASH_A, 1, -1)],
-)
+INVALID_QUOTA_ARGS = [
+    ("", 1, 1),
+    (None, 1, 1),
+    (HASH_A, -1, 1),
+    (HASH_A, 1, -1),
+    (HASH_A, float("nan"), 1),
+    (HASH_A, float("inf"), 1),
+    (HASH_A, 10**20, 1),
+    (HASH_A, 1001, 1),
+    (HASH_A, 2.0, 1),
+    (HASH_A, True, 1),
+    (HASH_A, 5, float("nan")),
+    (HASH_A, 5, 6),
+]
+
+
+@pytest.mark.parametrize("user_hash, global_limit, user_limit", INVALID_QUOTA_ARGS)
+def test_take_quota_invalid_arguments_leave_no_rows(
+    conn, user_hash, global_limit, user_limit
+):
+    """真實 PostgreSQL：不合法的額度參數在執行 SQL 前就拒絕，資料表沒有任何變化。"""
+    with pytest.raises(ValueError):
+        take_quota(conn, DAY, user_hash, global_limit, user_limit)
+    assert usage(conn, DAY, HASH_A) == (None, None)
+
+
+def test_take_quota_invalid_arguments_keep_existing_counts(conn):
+    assert _consume_in_savepoint(conn, DAY, HASH_A, 5, 5) == (1, 1)
+    for global_limit in (float("nan"), float("inf"), 10**20):
+        with pytest.raises(ValueError):
+            take_quota(conn, DAY, HASH_A, global_limit, 5)
+    assert usage(conn, DAY, HASH_A) == (1, 1)
+
+
+@pytest.mark.parametrize("user_hash, global_limit, user_limit", INVALID_QUOTA_ARGS)
 def test_pooled_consume_quota_rejects_invalid_arguments(
     readonly_pool, user_hash, global_limit, user_limit
 ):

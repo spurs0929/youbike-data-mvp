@@ -13,6 +13,13 @@
   PostgreSQL 版以 `_write()` 包 `take_quota`，額度不足時 `QuotaExhausted` 讓交易回滾，在交易外轉成結果。
   不在 `conn.transaction()` 區塊內呼叫 commit()／rollback()（psycopg 不允許）。
   額度日期以 `taipei_date()` 計算（Asia/Taipei）。介面已完成，接進 LLM 路徑在 LLM 階段。
+- 額度上限的驗證分兩層（只接受明確合法的值）：
+  1. 設定層 `load_quota_limits(environ)`：環境變數必須是 1～6 位 ASCII 數字（`re.fullmatch`），
+     解析後在 0～`QUOTA_LIMIT_MAX` 之間，且個人上限 ≤ 全站上限；任何一項不符合就回傳不可用
+     （fail-closed：呼叫端不呼叫 LLM），不會退回預設值。
+  2. 入口層 `_check_quota_args`：`take_quota` 與兩個 `consume_quota` 在取得連線、執行 SQL 之前都先檢查，
+     上限必須是 int（不接受 bool、float），範圍與大小關係同上。
+  `QUOTA_LIMIT_MAX` 是設定值的絕對上限（configuration ceiling），不是成本保證。
 
 處理保證：at-most-once。每個 webhookEventId 最多處理一次（主鍵擋重送）；不保證 exactly-once，
 也不保證每個事件都處理成功：程序在處理途中中斷、或狀態逾時改為 failed 的事件不會重試
@@ -28,8 +35,9 @@
 
 from __future__ import annotations
 
+import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Protocol, runtime_checkable
@@ -44,6 +52,13 @@ MAX_EVENT_TYPE_LENGTH = 32  # 與 line_events_type_chk 相同
 OPEN_TIMEOUT = timedelta(
     minutes=5
 )  # received／processing 超過這個時間 → failed（不重試）
+
+# 每日 LLM 額度上限的絕對上限（configuration ceiling）：設定值超過它一律視為設定錯誤。
+# 只限制「可以設定多大」，不代表實際成本安全；成本另由部署時的實際額度與供應商預算控制。
+QUOTA_LIMIT_MAX = 1000
+ENV_GLOBAL_LIMIT = "LLM_DAILY_GLOBAL_LIMIT"
+ENV_USER_LIMIT = "LLM_DAILY_USER_LIMIT"
+_LIMIT_TEXT_RE = re.compile(r"[0-9]{1,6}")  # 只接受 ASCII 數字；用 fullmatch，不用 ^…$
 
 STATUS_RECEIVED = "received"
 STATUS_PROCESSING = "processing"
@@ -129,15 +144,74 @@ def taipei_date(now: datetime) -> date:
     return now.astimezone(TAIPEI).date()
 
 
+def _is_valid_limit(value: object) -> bool:
+    # type(...) is int：排除 bool（int 的子類別）與 float（含 NaN、Infinity）
+    return type(value) is int and 0 <= value <= QUOTA_LIMIT_MAX
+
+
 def _check_quota_args(user_hash: str, global_limit: int, user_limit: int) -> None:
+    """額度參數的入口檢查：型別先於數值比較；不合法就丟 ValueError（訊息固定，不含參數值）。"""
     if not user_hash:
         raise ValueError("扣額度需要 user_hash（沒有 userId 的事件不呼叫 LLM）")
-    if global_limit < 0 or user_limit < 0:
-        raise ValueError("額度上限不可為負數")
+    if not (_is_valid_limit(global_limit) and _is_valid_limit(user_limit)):
+        raise ValueError(f"額度上限必須是 0～{QUOTA_LIMIT_MAX} 的整數")
+    if user_limit > global_limit:
+        raise ValueError("個人額度上限不可大於全站額度上限")
+
+
+@dataclass(frozen=True)
+class QuotaLimits:
+    global_limit: int
+    user_limit: int
+
+
+QUOTA_CONFIG_OK = "ok"
+QUOTA_CONFIG_MISSING = "missing"
+QUOTA_CONFIG_INVALID_FORMAT = "invalid_format"
+QUOTA_CONFIG_OUT_OF_RANGE = "out_of_range"
+QUOTA_CONFIG_USER_EXCEEDS_GLOBAL = "user_exceeds_global"
+
+
+@dataclass(frozen=True)
+class QuotaConfig:
+    """設定解析結果。limits 為 None 代表不可用（fail-closed）；reason 是固定代碼，可以寫進日誌。"""
+
+    limits: QuotaLimits | None
+    reason: str
+
+    @property
+    def usable(self) -> bool:
+        return self.limits is not None
+
+
+def _parse_limit(text: object) -> tuple[int | None, str]:
+    if text is None:
+        return None, QUOTA_CONFIG_MISSING
+    if not isinstance(text, str) or _LIMIT_TEXT_RE.fullmatch(text) is None:
+        return None, QUOTA_CONFIG_INVALID_FORMAT
+    value = int(text)
+    if not _is_valid_limit(value):
+        return None, QUOTA_CONFIG_OUT_OF_RANGE
+    return value, QUOTA_CONFIG_OK
+
+
+def load_quota_limits(environ: Mapping[str, str]) -> QuotaConfig:
+    """從環境變數讀取每日 LLM 額度上限。任何問題都回傳不可用，不退回預設值（fail-closed）。"""
+    global_limit, reason = _parse_limit(environ.get(ENV_GLOBAL_LIMIT))
+    if global_limit is None:
+        return QuotaConfig(None, reason)
+    user_limit, reason = _parse_limit(environ.get(ENV_USER_LIMIT))
+    if user_limit is None:
+        return QuotaConfig(None, reason)
+    if user_limit > global_limit:
+        return QuotaConfig(None, QUOTA_CONFIG_USER_EXCEEDS_GLOBAL)
+    return QuotaConfig(QuotaLimits(global_limit, user_limit), QUOTA_CONFIG_OK)
 
 
 def take_quota(conn, day: date, user_hash: str, global_limit: int, user_limit: int):
-    """在呼叫端已開啟的交易中扣額度；額度已滿時丟 QuotaExhausted（由呼叫端回滾）。"""
+    """在呼叫端已開啟的交易中扣額度；額度已滿時丟 QuotaExhausted（由呼叫端回滾）。
+    參數不合法時，在執行任何 SQL 之前丟 ValueError。"""
+    _check_quota_args(user_hash, global_limit, user_limit)
     conn.execute(_GLOBAL_ENSURE, (day,))
     row = conn.execute(_GLOBAL_TAKE, (day, global_limit)).fetchone()
     if row is None:
