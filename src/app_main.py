@@ -30,7 +30,8 @@
 
 LINE 事件分派器（C2b-2a）：
 - create_app_with_pool() 建立一個全服務共用的 line_dispatch.BoundedDispatcher（執行緒 4、名額 16），
-  存在 app.state.line_dispatcher，交給 webhook 在回 200 後處理事件。
+  存在 app.state.line_dispatcher，交給 webhook 處理不必在回 200 前完成的事件（回 200 不等它完成，
+  但任務可能在回 200 之前就開始）。
 - lifespan 結束時先 shutdown 分派器（停止接受新任務、取消排隊中的任務、等執行中的任務最多 5 秒），
   再關閉連線池；分派器 shutdown 失敗時仍會關閉連線池。shutdown 會阻塞，放到執行緒池執行。
 - 「shutdown 在 5 秒內返回」不等於「程序在 5 秒內結束」：執行中的任務不會被強制終止。

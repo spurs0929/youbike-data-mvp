@@ -1,5 +1,5 @@
 """LINE Messaging API webhook：簽章驗證、事件解析（LINE-0）、固定指令與定位查詢（LINE-1）、
-Webhook 事件冪等與狀態（LINE-2b）、回 200 後背景處理（C2b-2a）。
+Webhook 事件冪等與狀態（LINE-2b）、背景處理（C2b-2a，回 200 不等背景完成）。
 
 分工：
 - LINE 協定交給官方 SDK（line-bot-sdk v3）：X-Line-Signature 驗證與事件解析用
@@ -12,14 +12,19 @@ Webhook 事件冪等與狀態（LINE-2b）、回 200 後背景處理（C2b-2a）
 兩個階段（C2b-2a）：LINE 要求 2 秒內回 200，reply token 要在收到後 1 分鐘內使用。
 - 回 200 前（同步，整批在一個 run_in_threadpool 工作中）：簽章驗證、事件解析、第 1～3 步的冪等寫入，
   然後交給分派器（line_dispatch.BoundedDispatcher，有界執行緒池）。
-- 回 200 後（分派器的執行緒）：第 3a～5 步。
+- 背景（分派器的執行緒）：第 3a～5 步。HTTP 回應不等背景任務完成，但背景任務不一定在回 200 之後
+  才開始：同一個請求內，先交給分派器的事件可能在後面事件還在做冪等寫入時就開始查詢、甚至呼叫
+  Reply API，兩者會同時借用連線池。
 - 正式不變量：只有 record 與 mark_processing 都成功完成的事件，才會交給分派器、才可能呼叫 Reply API。
   冪等寫入失敗（fail closed）：不交給分派器、不呼叫 Reply API、不查詢。
-- 分派器滿載（執行中＋排隊已達上限）：不排隊、不回覆，事件改為 failed，outcome=dispatch_full。
-  寫 failed 也失敗時 outcome=dispatch_full_unrecorded（WARNING），事件留在 processing，
-  由清理工作 expire_open() 改為 failed；不重試。
+- 分派器拒絕接受任務（滿載、已關閉或 executor 提交失敗）：不排隊、不回覆，嘗試把事件寫成 failed（不重試）。
+  - 寫 failed 沒有丟例外：outcome=dispatch_full。不保證資料庫狀態已是 failed：更新 0 列時
+    （事件已不是 processing，例如被 expire_open() 或程式外修改；正常情況下極少發生，但無法嚴格排除）
+    另記 event_state_conflict WARNING，不設定請求內的故障標記。
+  - 寫 failed 丟例外：outcome=dispatch_full_unrecorded（WARNING）。例外不代表交易沒有提交，
+    事件可能是 processing 或 failed；仍是 processing 的由清理工作 expire_open() 改為 failed。
 - 請求內的資料庫故障標記（_BatchState.store_failure）：同一個請求內第一次寫入失敗
-  （record、mark_processing、滿載時寫 failed）之後，其餘事件不再存取資料庫、不交給分派器、不回覆，
+  （record、mark_processing、分派器拒絕後寫 failed，都是丟例外）之後，其餘事件不再存取資料庫、不交給分派器、不回覆，
   outcome 與第一次失敗相同。標記只存在於這一個請求，不影響其他請求；已交給分派器的事件照常處理。
 - 期限（起點 received_at 是 handler 第一行的 monotonic()，在讀 body 之前，整批共用，回 200 前的
   冪等寫入與排隊時間都算在內）：背景任務開始時已超過 BACKGROUND_START_DEADLINE_S → 不限流、不查詢、
@@ -58,7 +63,7 @@ Webhook 事件冪等與狀態（LINE-2b）、回 200 後背景處理（C2b-2a）
 
 狀態碼：
 - 200：簽章正確、事件已解析（包含 LINE 後台按 Verify 時送來的空事件）。回 200 時背景處理可能尚未完成；
-  略過的事件、冪等寫入失敗、分派器滿載、回覆失敗也都回 200，不要求 LINE 重送：
+  略過的事件、冪等寫入失敗、分派器拒絕、回覆失敗也都回 200，不要求 LINE 重送：
   每個事件的結果看 outcome 行與資料庫狀態（未寫入、received、processing、failed 等），不是 HTTP 狀態碼。
   回 5xx 只會讓 LINE 重送整批（reply token 多半已失效），不能補救已經發生的失敗。
 - 400：缺少或錯誤的 X-Line-Signature、body 不是 UTF-8 或不是合法的 webhook JSON。
@@ -80,7 +85,7 @@ Webhook 事件冪等與狀態（LINE-2b）、回 200 後背景處理（C2b-2a）
 除錯需要辨識使用者時，只記 user_log_id()：以 channel secret 衍生的金鑰對 userId 做 HMAC-SHA256，
 取十六進位前 16 碼（64 bit）。同一個 userId 每次得到相同代碼，但無法由代碼反推 userId。
 
-每事件結果（B1a）：每個解析出來的事件，不論走哪條路徑（含非預期例外、回覆失敗、滿載、取消），
+每事件結果（B1a）：每個解析出來的事件，不論走哪條路徑（含非預期例外、回覆失敗、分派器拒絕、取消），
 都寫剛好一行（交給分派器的由背景任務或取消通知寫，其餘在回 200 前寫）
 
     LINE event outcome=<結果> reply=<sent|failed|none> type=<事件類型> event=<webhookEventId> user=<16 碼>
@@ -90,7 +95,7 @@ Webhook 事件冪等與狀態（LINE-2b）、回 200 後背景處理（C2b-2a）
 - 等級：reply=failed、outcome=internal_error 或 dispatch_full_unrecorded 為 WARNING，其餘 INFO。
 - 簽章錯誤、格式錯誤、503、413 是請求層級，不寫 outcome 行（沿用原本的 WARNING）。
 - 其他 WARNING 是診斷日誌（例外類型、狀態衝突），與 outcome 行並存。
-- 資料庫寫入失敗（record、mark_processing、finish 三類；滿載時寫 failed 歸在 finish）的警告每類每 60 秒最多一筆，附期間略過的次數
+- 資料庫寫入失敗（record、mark_processing、finish 三類；分派器拒絕後寫 failed 歸在 finish）的警告每類每 60 秒最多一筆，附期間略過的次數
   （ThrottledLog，程序內計數：多個 worker 時各自計算；只影響日誌，不改變處理與回覆）。
 
 注意：
@@ -349,9 +354,9 @@ OUTCOME_UNSUPPORTED = "unsupported"  # 貼圖、圖片等，回固定提示
 OUTCOME_QUERY_UNAVAILABLE = "query_unavailable"  # 查詢時資料庫無法使用
 OUTCOME_QUERY_ERROR = "query_error"  # 查詢時其他錯誤
 OUTCOME_INTERNAL_ERROR = "internal_error"  # 非預期例外（不是回覆失敗）
-OUTCOME_DISPATCH_FULL = "dispatch_full"  # 分派器滿載，事件改為 failed，不回覆
+OUTCOME_DISPATCH_FULL = "dispatch_full"  # 分派器拒絕，寫 failed 無例外，不回覆
 OUTCOME_DISPATCH_FULL_UNRECORDED = (
-    "dispatch_full_unrecorded"  # 分派器滿載且寫 failed 失敗，事件留在 processing
+    "dispatch_full_unrecorded"  # 分派器拒絕且寫 failed 丟例外，事件可能留在 processing
 )
 OUTCOME_DISPATCH_CANCELLED = (
     "dispatch_cancelled"  # 排隊中被取消（服務關閉），留在 processing
@@ -455,7 +460,7 @@ def create_line_router(
     - rate_limiter：每位使用者限流（正式環境為 RedisRateLimiter）。
     - repository：站點查詢（與查詢 API 共用同一個實作）。
     - event_store：事件冪等與狀態（正式環境為 PooledLineEventStore，與查詢共用連線池）。
-    - dispatcher：回 200 後的背景處理（正式環境為 app 共用的 BoundedDispatcher；測試可用 InlineDispatcher）。
+    - dispatcher：背景處理（回 200 不等它完成；正式環境為 app 共用的 BoundedDispatcher；測試可用 InlineDispatcher）。
     - reply_func、clock、monotonic：只供測試注入；正式環境用 make_sdk_reply() 與目前時間。
       monotonic 同時用於期限（received_at）與日誌節流。
       限流的時間窗以 clock()（帶時區）換算的 Unix 秒數計算。
@@ -657,7 +662,8 @@ def create_line_router(
 
         if dispatcher.submit(task, on_cancel):
             return True
-        # 滿載：不排隊、不回覆，事件改為 failed（不重試）
+        # 分派器拒絕（滿載、已關閉或提交失敗）：不排隊、不回覆，嘗試寫 failed（不重試）。
+        # 寫入沒有例外就是 dispatch_full（0 列由 _write_status 記 event_state_conflict，不算故障）。
         exc = _write_status(event_id, STATUS_FAILED)
         if exc is None:
             result.outcome = OUTCOME_DISPATCH_FULL
@@ -666,7 +672,7 @@ def create_line_router(
             result.outcome = OUTCOME_DISPATCH_FULL_UNRECORDED
         return False
 
-    # ------------------------------------------------------------ 回 200 後（分派器的執行緒）
+    # ------------------------------------------------------------ 背景（分派器的執行緒；不一定在回 200 之後才開始）
 
     def _run_event(
         event, event_id: str, hashed: str | None, received_at: float

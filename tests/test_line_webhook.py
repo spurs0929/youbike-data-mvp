@@ -2065,6 +2065,60 @@ def test_full_dispatcher_failure_flag_does_not_leak_into_next_request():
     assert store.status_of("E2") == "failed"
 
 
+def test_full_dispatcher_zero_row_failed_write_is_conflict_not_store_failure(caplog):
+    # 分派器拒絕後寫 failed 更新 0 列（事件在 mark_processing 之後被其他地方改掉，例如
+    # expire_open() 或程式外修改）：仍是 dispatch_full，另記 event_state_conflict；
+    # 不重試、不回覆、不設定請求內的故障標記，同一請求的下一個事件照常寫入與分派。
+    spy = SpyReply()
+    store = AccessLogStore()
+
+    def changed_elsewhere():
+        row = store.events.get("E1")
+        if row is not None and row["status"] == "processing":
+            row["status"] = "done"
+
+    store.before = {"finish": changed_elsewhere}
+
+    class RejectFirstDispatcher(CountingDispatcher):
+        def submit(self, task, on_cancel=None):
+            self.full = self.submitted == 0
+            return super().submit(task, on_cancel)
+
+    dispatcher = RejectFirstDispatcher()
+    client = make_client(reply=spy, store=store, dispatcher=dispatcher)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        response = post(
+            client,
+            payload(
+                text_event("說明", reply_token="rt-1", event_id="E1"),
+                text_event("說明", reply_token="rt-2", event_id="E2"),
+            ),
+        )
+    assert response.status_code == 200
+    # E1：只寫一次 failed（不重試）；E2：照常寫入、分派、完成
+    assert store.access == [
+        ("record", "E1"),
+        ("mark_processing", "E1"),
+        ("finish", "E1"),
+        ("record", "E2"),
+        ("mark_processing", "E2"),
+        ("finish", "E2"),
+    ]
+    assert dispatcher.submitted == 2
+    assert spy.calls == [("rt-2", HELP_TEXT)]  # E1 不回覆
+    # 0 列不被當成已寫入 failed：資料庫維持其他地方寫入的狀態
+    assert store.status_of("E1") == "done"
+    assert store.status_of("E2") == "done"
+    assert outcomes(caplog) == [
+        ("dispatch_full", "none", "E1"),
+        ("answered", "sent", "E2"),
+    ]
+    assert (
+        "事件狀態未更新（event_state_conflict，event=E1，目標 failed）" in caplog.text
+    )
+    assert "事件狀態寫入失敗" not in caplog.text
+
+
 @pytest.mark.parametrize(
     "queue_s,expected", [(21.0, "deadline_expired"), (19.0, "answered")]
 )
