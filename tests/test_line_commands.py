@@ -16,7 +16,11 @@ from line_commands import (
     MAX_QUERY_LENGTH,
     MAX_REPLY_STATIONS,
     NEARBY_RADIUS_M,
+    PRIVACY_HINT,
+    PRIVACY_TEXT,
+    PRIVACY_WORDS,
     TOO_LONG_TEXT,
+    WELCOME_TEXT,
     LineCommandHandler,
     TextQueryKind,
     display_name,
@@ -84,6 +88,7 @@ def handler(stations=(), repository=None):
     ("text", "stations", "kind"),
     [
         ("說明", (), TextQueryKind.HELP),
+        ("隱私", (), TextQueryKind.PRIVACY),
         ("站" * 51, (), TextQueryKind.INVALID),
         ("\0", (), TextQueryKind.INVALID),
         ("101", (), TextQueryKind.ID_NOT_FOUND),
@@ -605,3 +610,96 @@ def test_nearby_title_from_location_reply_round_trip():
 )
 def test_text_with_nul_shows_help(text):
     assert handler([station("1")]).reply_for_text(text) == HELP_TEXT
+
+
+# ================================================================ 隱私說明（T1，設計 v1.4 8.5 第 4 點）
+
+
+@pytest.mark.parametrize("text", [*sorted(PRIVACY_WORDS), "PRIVACY", " 隱私 "])
+def test_privacy_words_show_notice_without_query(text):
+    repo = SpyRepository()
+    result = handler(repository=repo).query_text(text)
+    assert (result.kind, result.text) == (TextQueryKind.PRIVACY, PRIVACY_TEXT)
+    assert repo.calls == []
+
+
+@pytest.mark.parametrize("text", ["隱私權政策", "我的隱私", "隱"])
+def test_privacy_command_is_exact_match_only(text):
+    # 只有完全相符才是指令；其他文字照常當站名搜尋
+    assert handler().query_text(text).kind is not TextQueryKind.PRIVACY
+
+
+def test_help_text_ends_with_privacy_hint():
+    assert HELP_TEXT.endswith("\n" + PRIVACY_HINT)
+    assert "OpenAI" in PRIVACY_HINT and "「隱私」" in PRIVACY_HINT
+    assert all(word.casefold() == word for word in PRIVACY_WORDS)
+
+
+def test_welcome_text_contains_usage_and_full_privacy_notice():
+    assert WELCOME_TEXT.startswith("歡迎使用 YouBike 站點查詢！\n")
+    assert PRIVACY_TEXT in WELCOME_TEXT
+    assert "市政府" in WELCOME_TEXT and "「隱私」" in WELCOME_TEXT
+
+
+def test_privacy_notice_matches_implementation_constants():
+    # 說明文字裡的數字必須與實際程式／部署設定一致；改其中一邊時這個測試會失敗
+    from line_llm import MEMORY_TTL_S
+    from line_store import EVENT_RETENTION_DAYS, USAGE_RETENTION_DAYS
+    from llm_agent import MEMORY_TURNS
+    from rate_limiter import KEY_TTL_SECONDS
+
+    assert f"保存約 {EVENT_RETENTION_DAYS} 天" in PRIVACY_TEXT
+    assert f"保存約 {USAGE_RETENTION_DAYS} 天" in PRIVACY_TEXT
+    assert f"保存約 {KEY_TTL_SECONDS // 60} 分鐘" in PRIVACY_TEXT
+    assert KEY_TTL_SECONDS % 60 == 0
+    assert f"最近 {MEMORY_TURNS} 輪" in PRIVACY_TEXT
+    assert f"超過 {int(MEMORY_TTL_S // 60)} 分鐘" in PRIVACY_TEXT
+    assert MEMORY_TTL_S % 60 == 0
+
+
+def test_privacy_notice_log_retention_matches_journald_config():
+    from pathlib import Path
+
+    conf = (
+        Path(__file__).resolve().parents[1] / "deploy" / "journald-youbike.conf"
+    ).read_text(encoding="utf-8")
+    match = re.search(r"^MaxRetentionSec=([0-9]+)day$", conf, re.MULTILINE)
+    assert match is not None
+    assert f"原則上保存不超過 {match.group(1)} 天" in PRIVACY_TEXT
+
+
+def test_privacy_notice_covers_required_points_without_overclaiming():
+    # 8.5 第 4 點：記錄哪些資料、用途、保存多久；AI 查詢會把遮罩後的訊息送往 OpenAI
+    for phrase in (
+        "不保存 LINE 使用者 ID 原文",
+        "用於避免重複處理",
+        "用於額度控制",
+        "送到 OpenAI",
+        "程式不會附帶 LINE 使用者 ID",
+        "系統日誌記錄事件編號",
+        "嘗試自動遮蔽可辨識的",
+        "身分證／居留證字號",
+        "無法涵蓋所有個人資料",
+        "不用於訓練模型",
+        "濫用監控紀錄最多 30 天",
+        "可能更久",
+    ):
+        assert phrase in PRIVACY_TEXT, phrase
+    # 不宣稱未經驗證的匿名化或「不保存」：雜湊代碼不是匿名，OpenAI 端有濫用監控紀錄
+    for claim in ("匿名", "完全不保存", "不會保存任何", "零保留", "立即刪除"):
+        assert claim not in WELCOME_TEXT, claim
+
+
+@pytest.mark.parametrize("text", [HELP_TEXT, PRIVACY_TEXT, WELCOME_TEXT])
+def test_fixed_privacy_texts_are_plain_and_fit_line_limit(text):
+    # LINE 上限 5,000（UTF-16 code unit）；不含控制、格式（零寬、Bidi）或私用區字元，也不含網址
+    import unicodedata
+
+    from line_webhook import MAX_TEXT_LENGTH, utf16_length
+
+    assert utf16_length(text) <= MAX_TEXT_LENGTH
+    assert all(
+        char == "\n" or unicodedata.category(char) not in {"Cc", "Cf", "Co"}
+        for char in text
+    )
+    assert "http" not in text and "www." not in text

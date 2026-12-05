@@ -25,14 +25,19 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from linebot.v3.messaging import ApiException
 from linebot.v3.messaging.rest import RESTClientObject
+from linebot.v3.webhooks import FollowEvent
 
 import app_main
 import line_webhook
 from line_commands import (
     ERROR_TEXT,
     HELP_TEXT,
+    PRIVACY_HINT,
+    PRIVACY_TEXT,
     UNAVAILABLE_TEXT,
     UNSUPPORTED_TEXT,
+    WELCOME_TEXT,
+    LineCommandHandler,
 )
 from line_dispatch import InlineDispatcher
 from line_llm import BUSY_TEXT, FAILED_TEXT, QUOTA_TEXT, LineLlm, LlmGate
@@ -265,6 +270,8 @@ def make_line_llm(model, *, gate=None, limits=None, monotonic=time.monotonic):
         ("9999", {"type": "user", "userId": USER_ID}, 0),
         ("1" * 33, {"type": "user", "userId": USER_ID}, 0),
         ("市政府", {"type": "user", "userId": USER_ID}, 0),
+        ("說明", {"type": "user", "userId": USER_ID}, 0),
+        ("隱私", {"type": "user", "userId": USER_ID}, 0),
         ("\0", {"type": "user", "userId": USER_ID}, 0),
         (" " * 201 + "陌生站", {"type": "user", "userId": USER_ID}, 0),
     ],
@@ -626,13 +633,102 @@ def image_event():
     return event
 
 
-def test_follow_and_unknown_events_are_skipped():
+def test_unknown_and_unfollow_events_are_skipped():
     unknown = base_event("brand_new_event_type", reply_token="reply-token-x")
+    unfollow = base_event("unfollow", event_id="01UNFOLLOW")
+    del unfollow["replyToken"]  # LINE 的 unfollow 事件沒有 reply token
     spy = SpyReply()
-    body = payload(follow_event(), unknown)
+    body = payload(unknown, unfollow)
     response = post(make_client(reply=spy), body)
     assert response.status_code == 200
     assert spy.calls == []
+
+
+def test_follow_replies_welcome_with_privacy_notice_without_query_or_llm(caplog):
+    # T1（設計 v1.4 8.5 第 4 點）：加好友回歡迎訊息＋隱私說明；不查詢、不限流、不呼叫模型、不扣額度
+    spy = SpyReply()
+    repository = RecordingRepository()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    limiter = InMemoryRateLimiter(limit=1000)
+    model = WebhookModel()
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        response = post(
+            make_client(
+                reply=spy,
+                repository=repository,
+                store=store,
+                limiter=limiter,
+                llm=make_line_llm(model),
+            ),
+            payload(follow_event()),
+        )
+    assert response.status_code == 200
+    assert spy.calls == [("reply-token-follow", WELCOME_TEXT)]
+    assert repository.queries == 0
+    assert limiter.hits == 0
+    assert model.calls == []
+    assert store.status_of("01EVT3") == "done"
+    assert store.global_usage == {}
+    assert outcomes(caplog) == [("welcomed", "sent", "01EVT3")]
+
+
+def test_unblock_follow_also_gets_welcome():
+    # 解除封鎖也是 follow 事件（follow.isUnblocked = true），同樣回歡迎訊息
+    event = follow_event()
+    event["follow"] = {"isUnblocked": True}
+    spy = SpyReply()
+    post(make_client(reply=spy), payload(event))
+    assert spy.calls == [("reply-token-follow", WELCOME_TEXT)]
+
+
+def test_follow_without_reply_token_is_ignored(caplog):
+    # SDK 把缺少 replyToken 的 follow 解析成 UnknownEvent，走一般的略過路徑
+    event = follow_event()
+    del event["replyToken"]
+    spy = SpyReply()
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        post(make_client(reply=spy), payload(event))
+    assert spy.calls == []
+    assert outcomes(caplog) == [("ignored", "none", "01EVT3")]
+    # 直接給 FollowEvent（略過 SDK 驗證）且 reply token 為空：也不產生回覆文字
+    follow = FollowEvent.construct(type="follow", reply_token=None)
+    handler = LineCommandHandler(RecordingRepository())
+    assert line_webhook.compose_reply(follow, handler) == (None, "ignored")
+
+
+@pytest.mark.parametrize("text", ["隱私", " 隱私說明 ", "隱私權", "PRIVACY", "privacy"])
+def test_privacy_command_replies_notice_without_llm(text):
+    # 「隱私」是固定指令：不查詢站名、不呼叫模型（不會因為站名查無而進 AI 查詢）
+    spy = SpyReply()
+    repository = RecordingRepository()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    model = WebhookModel()
+    post(
+        make_client(
+            reply=spy,
+            repository=repository,
+            store=store,
+            llm=make_line_llm(model),
+        ),
+        payload(text_event(text)),
+    )
+    assert spy.calls == [("reply-token-1", PRIVACY_TEXT)]
+    assert repository.queries == 0
+    assert model.calls == []
+    assert store.global_usage == {}
+
+
+def test_help_reply_points_to_privacy_without_llm():
+    spy = SpyReply()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    model = WebhookModel()
+    post(
+        make_client(reply=spy, store=store, llm=make_line_llm(model)),
+        payload(text_event("說明")),
+    )
+    assert spy.calls == [("reply-token-1", HELP_TEXT)]
+    assert HELP_TEXT.endswith(PRIVACY_HINT)
+    assert model.calls == []
 
 
 def test_sticker_and_image_get_unsupported_notice():
@@ -1291,7 +1387,11 @@ def test_rate_limiter_unavailable_fails_closed_without_querying(caplog):
             payload(text_event("市政府", event_id="01DOWN"), follow_event()),
         )
     assert response.status_code == 200
-    assert spy.calls == [("reply-token-1", line_webhook.BUSY_TEXT)]
+    # follow 不受限流影響：照常回歡迎訊息
+    assert spy.calls == [
+        ("reply-token-1", line_webhook.BUSY_TEXT),
+        ("reply-token-follow", WELCOME_TEXT),
+    ]
     assert repository.queries == 0
     assert store.status_of("01DOWN") == "failed"
     assert store.status_of("01EVT3") == "done"  # follow 不受限流影響
@@ -1606,7 +1706,7 @@ OUTCOME_CASES = [
     ("search", lambda: text_event("市政府"), {}, "answered", "sent"),
     ("location", lambda: location_event(), {}, "answered", "sent"),
     ("sticker", sticker_event, {}, "unsupported", "sent"),
-    ("follow", follow_event, {}, "ignored", "none"),
+    ("follow", follow_event, {}, "welcomed", "sent"),
     ("unknown-type", lambda: base_event("brand_new"), {}, "ignored", "none"),
     (
         "no-event-id",
@@ -1805,7 +1905,7 @@ def test_multi_event_webhook_logs_one_outcome_per_event_in_order(caplog):
     assert outcomes(caplog) == [
         ("answered", "sent", "E1"),
         ("answered", "failed", "E2"),
-        ("ignored", "none", "01EVT3"),
+        ("welcomed", "sent", "01EVT3"),
         ("duplicate", "none", "E1"),
         ("unsupported", "sent", "01EVT2"),
     ]

@@ -55,7 +55,8 @@ Webhook 事件冪等與狀態（LINE-2b）、背景處理（C2b-2a，回 200 不
 - 文字訊息 → LineCommandHandler.reply_for_text（說明、站號、站名搜尋）
 - 位置訊息 → LineCommandHandler.reply_for_location（附近站點）
 - 其他訊息（貼圖、圖片、語音、檔案等）→ 固定提示，不查詢
-- 其他事件（加好友、封鎖等）→ 略過
+- 加好友（follow，含解除封鎖）→ 歡迎訊息＋隱私說明（WELCOME_TEXT，T1），不查詢、不限流、不進 AI 查詢
+- 其他事件（封鎖等）→ 略過
 - 資料庫無法使用 → 回覆「查詢服務暫時無法使用」；其他非預期錯誤 → 回覆「查詢時發生錯誤」，
   兩者都只記例外類型。查詢與回覆在分派器的執行緒中完成，不卡住事件迴圈，也不延後回 200。
 
@@ -133,6 +134,7 @@ from linebot.v3.messaging import (
 )
 from linebot.v3.webhook import WebhookParser
 from linebot.v3.webhooks import (
+    FollowEvent,
     LocationMessageContent,
     MessageEvent,
     TextMessageContent,
@@ -143,6 +145,7 @@ from line_commands import (
     ERROR_TEXT,
     UNAVAILABLE_TEXT,
     UNSUPPORTED_TEXT,
+    WELCOME_TEXT,
     Clock,
     LineCommandHandler,
     TextQueryKind,
@@ -322,6 +325,9 @@ def compose_reply(event, handler: LineCommandHandler) -> tuple[str | None, str]:
 def _compose_reply(
     event, handler: LineCommandHandler
 ) -> tuple[str | None, str, TextQueryKind | None]:
+    if isinstance(event, FollowEvent) and event.reply_token:
+        # 固定文字：不查詢資料庫、kind 為 None，所以不會進 AI 查詢
+        return WELCOME_TEXT, OUTCOME_WELCOMED, None
     if not isinstance(event, MessageEvent) or not event.reply_token:
         return None, OUTCOME_IGNORED, None
     message = event.message
@@ -360,7 +366,8 @@ OUTCOME_NO_USER_ID = "no_user_id"  # 訊息事件沒有 userId，無法限流
 OUTCOME_RATE_LIMITED = "rate_limited"  # 剛好超過上限，回「太頻繁」
 OUTCOME_RATE_LIMITED_SILENT = "rate_limited_silent"  # 已超過，不回覆
 OUTCOME_LIMITER_UNAVAILABLE = "limiter_unavailable"  # 限流後端無法使用（fail-closed）
-OUTCOME_IGNORED = "ignored"  # 不需回覆的事件（follow 等，或沒有 reply token）
+OUTCOME_IGNORED = "ignored"  # 不需回覆的事件（unfollow 等，或沒有 reply token）
+OUTCOME_WELCOMED = "welcomed"  # 加好友，回歡迎訊息＋隱私說明
 OUTCOME_ANSWERED = "answered"  # 查詢完成（說明、站名、站號、位置，含查無結果）
 OUTCOME_UNSUPPORTED = "unsupported"  # 貼圖、圖片等，回固定提示
 OUTCOME_QUERY_UNAVAILABLE = "query_unavailable"  # 查詢時資料庫無法使用
@@ -393,6 +400,7 @@ OUTCOMES = frozenset(
         OUTCOME_RATE_LIMITED_SILENT,
         OUTCOME_LIMITER_UNAVAILABLE,
         OUTCOME_IGNORED,
+        OUTCOME_WELCOMED,
         OUTCOME_ANSWERED,
         OUTCOME_UNSUPPORTED,
         OUTCOME_QUERY_UNAVAILABLE,

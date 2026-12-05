@@ -5,6 +5,9 @@
 
 指令：
 - 「說明」「help」「?」等：使用說明（B1a 起不再列出站號範例：使用者不會記 9 碼站號，回覆也不顯示站號）。
+  最後一行是隱私提示，指向「隱私」指令（T1，設計 v1.4 8.5 第 4 點）。
+- 「隱私」「privacy」等：完整隱私說明（PRIVACY_TEXT），不查詢、不進 AI 查詢。
+- 加好友（follow 事件，在 line_webhook 處理）：回 WELCOME_TEXT（用法＋隱私說明），不查詢、不進 AI 查詢。
 - 純數字 1～32 碼：視為站號，查單站（功能保留，只是不寫在說明裡）。
 - 其他文字（去除前後空白後 1～50 字）：站名關鍵字搜尋，最多顯示 MAX_REPLY_STATIONS 站。
   查詢前先去掉結尾的「（○○區）」或「(○○區)」（B1a，見 strip_district_suffix），
@@ -81,11 +84,61 @@ DISTRICT_SUFFIX_PATTERN = re.compile(
     r"(.+?)\s*[(（]([^()（）]+)[)）](?: 約 (?:0|[1-9][0-9]*) 公尺)?"
 )
 
-HELP_TEXT = (
-    "YouBike 站點查詢\n"
+PRIVACY_WORDS = frozenset({"隱私", "隱私說明", "隱私權", "privacy"})
+
+USAGE_TEXT = (
     "・輸入站名關鍵字，例如：市政府\n"
     "・傳送位置：查附近 500 公尺內的站點\n"
     "資料約每 5 分鐘更新，實際車數以現場為準。"
+)
+PRIVACY_HINT = (
+    "隱私：站名查不到時可能改用 AI 查詢，訊息會先遮蔽部分個資再送往 OpenAI；"
+    "輸入「隱私」查看完整說明。"
+)
+HELP_TEXT = "YouBike 站點查詢\n" + USAGE_TEXT + "\n" + PRIVACY_HINT
+
+# 隱私說明（T1，設計 v1.4 8.5 第 4 點）。每一項都要與程式和部署設定一致，
+# tests/test_line_commands.py 會比對這裡的數字與對應常數；改其中一邊就要改另一邊。
+# - 事件紀錄 7 天、每日用量 30 天：docs/schema.md 第八節、src/line_cleanup_job.py（每天清理一次）
+# - 限流計數約 2 分鐘：rate_limiter.KEY_TTL_SECONDS
+# - 系統日誌原則上不超過 14 天：deploy/journald-youbike.conf（MaxRetentionSec=14day，另有 200 MB 上限）；
+#   outcome 行含 webhookEventId、事件類型、user_log_id（16 碼），見 line_webhook._log_outcome
+# - 對話記憶 2 輪、10 分鐘：llm_agent.MEMORY_TURNS、line_llm.MEMORY_TTL_S；
+#   過期項目是在下一次 AI 查詢（讀或寫記憶）時清除，服務重新啟動也會清空，所以不寫成「10 分鐘後刪除」
+# - 遮蔽類別：llm_guard.mask_pii（電話、Email、身分證／居留證字號、信用卡號）；規則比對，姓名、地址不處理。
+#   「不會附帶 LINE 使用者 ID」指程式不送出 userId（llm_agent 拿不到 userId；user_hash 只用於輸出掃描），
+#   不保證使用者自己打在訊息裡的內容都會被遮蔽
+# - OpenAI：官方文件 https://developers.openai.com/api/docs/guides/your-data（2026-12-05 查證）：
+#   API 資料預設不用於訓練（除非組織自行選擇分享）；/v1/responses 濫用監控紀錄保存 30 天，
+#   法律要求或為防止危害時可能更久。程式另以 store=False 呼叫，但不據此宣稱 OpenAI 不保存。
+PRIVACY_TEXT = (
+    "【隱私說明】\n"
+    "1. 保存的資料\n"
+    "・不保存 LINE 使用者 ID 原文，改用以金鑰雜湊產生的代碼。\n"
+    "・每次事件（傳訊息、加好友等）記錄這個代碼、事件編號、類型、處理狀態與時間，"
+    "用於避免重複處理，保存約 7 天。\n"
+    "・使用 AI 查詢時，記錄每日使用次數，用於額度控制，保存約 30 天。\n"
+    "・頻率限制的計數保存約 2 分鐘。\n"
+    "・系統日誌記錄事件編號、類型、處理結果與另一組簡短代碼，用於除錯，"
+    "原則上保存不超過 14 天。\n"
+    "2. 訊息內容與位置\n"
+    "・只用於查詢站點並回覆，不寫入資料庫或系統日誌。\n"
+    "3. AI 查詢（OpenAI）\n"
+    "・一對一聊天中，站名查不到時，可能改用 AI 查詢：訊息會先嘗試自動遮蔽可辨識的電話、"
+    "Email、身分證／居留證字號及信用卡號，再送到 OpenAI；程式不會附帶 LINE 使用者 ID。\n"
+    "・自動遮蔽無法涵蓋所有個人資料（例如姓名、地址），請不要在訊息中輸入個人資料。\n"
+    "・為了接續對話，最近 2 輪（遮蔽後的訊息與 AI 回覆）暫存在伺服器記憶體，"
+    "不寫入資料庫；超過 10 分鐘就不再使用，並在之後的 AI 查詢或服務重新啟動時清除。\n"
+    "・依 OpenAI 官方說明，API 資料預設不用於訓練模型；"
+    "OpenAI 會保存濫用監控紀錄最多 30 天，法律要求或為防止危害時可能更久。\n"
+    "・站名查得到或傳送位置時，不會使用 AI 查詢，也不會送到 OpenAI。"
+)
+WELCOME_TEXT = (
+    "歡迎使用 YouBike 站點查詢！\n"
+    + USAGE_TEXT
+    + "\n\n"
+    + PRIVACY_TEXT
+    + "\n\n之後輸入「隱私」可再次查看這份說明，輸入「說明」查看用法。"
 )
 UNSUPPORTED_TEXT = "目前只支援文字與位置訊息。輸入「說明」查看用法。"
 TOO_LONG_TEXT = f"關鍵字太長了（最多 {MAX_QUERY_LENGTH} 字）。輸入「說明」查看用法。"
@@ -98,6 +151,7 @@ Clock = Callable[[], datetime]
 
 class TextQueryKind(Enum):
     HELP = "help"
+    PRIVACY = "privacy"
     INVALID = "invalid"
     FOUND = "found"
     ID_NOT_FOUND = "id_not_found"
@@ -186,6 +240,8 @@ class LineCommandHandler:
         query = (text or "").strip()
         if not query or query.casefold() in HELP_WORDS:
             return TextQueryResult(TextQueryKind.HELP, HELP_TEXT)
+        if query.casefold() in PRIVACY_WORDS:
+            return TextQueryResult(TextQueryKind.PRIVACY, PRIVACY_TEXT)
         # 先去行政區尾綴再檢查長度：複製來的「站名（行政區）」可能剛好超過 50 字
         query = strip_district_suffix(query)
         if len(query) > MAX_QUERY_LENGTH:
