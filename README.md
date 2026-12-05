@@ -7,6 +7,34 @@
 
 - 部署：GCP e2-micro（PostgreSQL、Redis、FastAPI＋uvicorn、Caddy HTTPS、systemd、cron）
 
+## 靜態儀表板
+
+在專案根目錄以 Node.js 20.19+ 或 22.12+（含較新版本）執行：
+
+```sh
+cd dashboard
+npm ci
+npm run dev
+```
+
+指標與資料時間維護於 `dashboard/src/data/metrics.json`。LINE 加好友連結和 QR Code 目前為預留位置。
+
+在 `dashboard/` 建立正式版本並在本機預覽：
+
+```sh
+npm run build
+npm run preview
+```
+
+部署時，先確認已安裝 Firebase CLI 並在 Firebase 專案啟用 Hosting。在 `dashboard/` 執行下列指令，將 `YOUR_PROJECT_ID` 替換為實際的 Firebase 專案 ID：
+
+```sh
+firebase login
+firebase deploy --only hosting --project YOUR_PROJECT_ID
+```
+
+`firebase.json` 會發布 `dist/`，並將找不到對應靜態檔案的路徑改寫至 `index.html`。
+
 ## 開發進度
 
 | 階段 | 內容 | 狀態 |

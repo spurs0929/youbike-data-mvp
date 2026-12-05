@@ -9,6 +9,11 @@ venv/
 
 # Local data dumps
 data/
+!/dashboard/src/data/
+
+# Dashboard build output and dependencies
+/dashboard/dist/
+/dashboard/node_modules/
 
 # Editor / OS
 .vscode/
