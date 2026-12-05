@@ -95,6 +95,23 @@ EXPIRE_OPEN = """
        AND updated_at < now() - interval '5 minutes'
 """
 
+# 保存期限（docs/schema.md 第八節）：事件 7 天、每日用量 30 天；由清理工作 src/line_cleanup_job.py
+# 以資料表擁有者 youbike 執行（youbike_api 沒有 DELETE 權限）。
+EVENT_RETENTION_DAYS = 7
+USAGE_RETENTION_DAYS = 30
+
+# 只刪終止狀態、received_at 超過 7 天的事件（剛好 7 天仍保留）。
+# 尚未結束的事件不刪：清理工作會先執行 EXPIRE_OPEN，把逾時的改為 failed。
+PURGE_EVENTS = """
+    DELETE FROM line_webhook_events
+     WHERE status IN ('done', 'failed')
+       AND received_at < now() - make_interval(days => %s)
+"""
+
+# 每日用量：參數是 usage_cutoff() 算出的臺北日期，早於它的列刪除（該日期本身保留）
+PURGE_USER_USAGE = "DELETE FROM line_user_daily_usage WHERE usage_date < %s"
+PURGE_GLOBAL_USAGE = "DELETE FROM line_global_daily_usage WHERE usage_date < %s"
+
 # 額度：固定先全站、再個人（插入與加鎖都依這個順序），任一邊已滿就整筆回滾
 _GLOBAL_ENSURE = "INSERT INTO line_global_daily_usage (usage_date) VALUES (%s) ON CONFLICT DO NOTHING"
 _GLOBAL_TAKE = """
@@ -142,6 +159,11 @@ def taipei_date(now: datetime) -> date:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now 必須是帶時區的 datetime")
     return now.astimezone(TAIPEI).date()
+
+
+def usage_cutoff(now: datetime) -> date:
+    """每日用量的保留起點（臺北日期）：今天 − 30 天。早於它的列由清理工作刪除，這一天本身保留。"""
+    return taipei_date(now) - timedelta(days=USAGE_RETENTION_DAYS)
 
 
 def _is_valid_limit(value: object) -> bool:

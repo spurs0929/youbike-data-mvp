@@ -489,7 +489,7 @@ Redis 方案與 PostgreSQL-only 方案共用；PostgreSQL 版限流表只在選�
   金鑰為獨立的 `YOUBIKE_USER_HMAC_KEY`（與日誌用的 16 碼代碼不同金鑰）。
 - 權限：`youbike_api` 對三張表只有 SELECT、INSERT、UPDATE，沒有 DELETE、TRUNCATE（`deploy/api-db-role.sql`）。
   角色預設唯讀交易，寫入時以 `BEGIN READ WRITE` 開啟讀寫交易。
-- 保存期限：事件 7 天、每日用量 30 天；清理由資料表擁有者 `youbike` 執行（清理工作在 LINE-2 部署時加入）。
+- 保存期限：事件 7 天、每日用量 30 天；清理由資料表擁有者 `youbike` 執行（`src/line_cleanup_job.py`，排程與邊界見 `deploy/README.md`〈LINE 清理排程〉）。
 
 ### `line_webhook_events`
 

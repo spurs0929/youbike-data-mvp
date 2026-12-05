@@ -35,9 +35,9 @@
 
 | 檔案 | 安裝位置 | 用途 |
 |---|---|---|
-| `crontab.txt` | `youbike` 使用者的 crontab | 每分鐘擷取（`flock -n`）、每 5 分鐘健康檢查；D1-a 起加上每 5 分鐘的 4C 快照 |
+| `crontab.txt` | `youbike` 使用者的 crontab | 每分鐘擷取（`flock -n`）、每 5 分鐘健康檢查；D1-a 起加上每 5 分鐘的 4C 快照；LINE 部署起加上清理排程（見〈LINE 清理排程〉） |
 | `check_health.py` | 不安裝，從 repo 執行 | 唯讀檢查：最近成功擷取（> 10 分鐘警告）、磁碟使用率（≥ 80% 警告） |
-| `logrotate-youbike` | `/etc/logrotate.d/youbike` | `logs/*.log`（`collect.log`、`health.log`，D1-a 起含 `snapshot.log`）每日輪替，保留 14 天，單檔 20 MB 上限 |
+| `logrotate-youbike` | `/etc/logrotate.d/youbike` | `logs/*.log`（`collect.log`、`health.log`，D1-a 起含 `snapshot.log`，LINE 部署起含 `line-cleanup.log`）每日輪替，保留 14 天，單檔 20 MB 上限 |
 | `journald-youbike.conf` | `/etc/systemd/journald.conf.d/youbike.conf` | 系統日誌保留 14 天、最多 200 MB |
 | `env.example` | 不安裝 | 環境變數說明（`YOUBIKE_DATA_DIR`；D1-a 起加上 `YOUBIKE_DATABASE_URL`） |
 | `postgresql-youbike.conf` | `/etc/postgresql/16/main/conf.d/youbike.conf` | D1-a：只用 Unix socket、`max_connections`、`shared_buffers` |
@@ -69,9 +69,10 @@ Free Tier 只涵蓋 us-west1／us-central1／us-east1 的 e2-micro 與 30 GB 標
 /home/youbike/                  專用使用者 youbike（非 root）
   youbike-data-mvp/             repo（含 .venv/）
   data/                         YOUBIKE_DATA_DIR：raw/ gzip、fetch_batches.jsonl（權限 700）
-  logs/                         collect.log、health.log、snapshot.log（D1-a）（logrotate 管理）
+  logs/                         collect.log、health.log、snapshot.log（D1-a）、line-cleanup.log（LINE）（logrotate 管理）
   collect.lock                  擷取的 flock 鎖檔
   snapshot.lock                 4C 的 flock 鎖檔（D1-a）
+  line-cleanup.lock             LINE 清理排程的 flock 鎖檔
 ```
 
 **日誌與資料分開**：logrotate 只處理 `logs/*.log`。`data/` 底下的原始 gzip 與
@@ -1701,6 +1702,122 @@ printf "%s" "$L" | grep . | sort | uniq -c | sort -rn || true
 - 只輸出筆數與 `outcome／reply` 分組，不輸出 event id 或使用者代碼。
 - 讀不到 journal 時印 `ERROR` 並以非 0 結束；「事件總數：0」代表這段時間沒有事件。
 
+### LINE 清理排程
+
+`src/line_cleanup_job.py`，排程寫在 `crontab.txt`（`youbike` 使用者）。保存期限見 `docs/schema.md` 第八節。
+
+#### 設計
+
+| 工作 | 時間（cron 以 UTC 解讀） | 內容 |
+|---|---|---|
+| `expire` | 每 5 分鐘的第 2 分鐘（2、7…57 分；錯開 4C 的 1、6…分） | `received`／`processing` 超過 5 分鐘的事件改為 `failed`（不重試，at-most-once） |
+| `purge` | 每天 19:33（臺北 03:33） | 先做一次 `expire`，再刪除 `done`／`failed` 且 `received_at` 超過 7 天的事件，以及臺北日期早於「今天 − 30 天」的個人與全站每日用量（剛好 7 天、剛好 30 天前的那一天都保留；用量保留今天及前 30 天，共 31 個日期） |
+
+- **以資料表擁有者 `youbike` 執行**（`YOUBIKE_DATABASE_URL=postgresql:///youbike`，peer 驗證、不含密碼，沿用 `crontab.txt` 開頭的設定）。
+  API 角色 `youbike_api` 沒有 DELETE 權限，維持不變。
+- 每一個資料步驟是一個短交易；某一步失敗就停止並以結束碼 1 結束，不自動重試，前面已確認提交的步驟維持提交（每一步重跑都安全）。
+- **時間限制**（都是防禦性的上限，不是保證）：
+  - 程式內：`connect_timeout` 10 秒；連線後設定 `lock_timeout` 5 秒、`statement_timeout` 30 秒。這些由 libpq／PostgreSQL 執行，
+    伺服器正常回應時，鎖等不到或 SQL 太久會失敗結束、等下一次排程；伺服器本身沒有回應時不一定有效。
+  - 外層：crontab 以 `timeout -k 10 180` 執行程式（放在 `flock` 裡面）：超過 180 秒送 TERM，再 10 秒送 KILL，程序結束後 `flock`
+    跟著結束並釋放鎖。這是整體執行時間的防禦性限制，**不代表能處理所有 OS 層級的不可中斷等待**（例如卡在磁碟 I/O 的程序，KILL 也要等它回來才會結束）。
+- **與 API 同時執行**：
+  - 會改事件狀態的 SQL 只有三條，都帶 `status` 條件（`TO_PROCESSING` 限 `received`、`FINISH` 限 `processing`、`EXPIRE_OPEN` 限 `received`／`processing`），
+    終止狀態不會被改回 `processing`。兩邊同時更新同一列時，後到的等列鎖、拿到鎖後重新評估條件（READ COMMITTED）：
+    `finish` 先提交 → `expire` 不改；`expire` 先提交 → `finish` 更新 0 列，API 寫一筆 `event_state_conflict` 日誌。
+  - `expire` 只改狀態，**不會取消、中斷或重新分派**仍在執行的背景工作，也不會觸發重試；同一個 `webhookEventId` 重送一律由主鍵擋下，
+    所以不會因為 `expire` 而重複扣額度、重複呼叫模型或重複回覆。
+  - 期限的關係：程式只在收到 webhook 後 50 秒內（`REPLY_DEADLINE_S`）才會**開始呼叫** Reply API，扣額度與開始呼叫模型的門檻是 20 秒；
+    `expire` 要在 `mark_processing` 之後超過 5 分鐘才會改狀態。正常情況下，`expire` 改狀態時回覆早已送出或已放棄。
+    Reply 請求本身另有 HTTP 連線／讀取逾時，但那不是整體的 wall-clock 上限；極端情況（例如請求卡住）下回覆可能晚於 `expire`，
+    此時回覆照常完成，只是事件狀態已是 `failed`、`finish` 更新 0 列。
+  - 刪除的每日用量都是 30 天前的日期，不會碰到當天扣額度的列；刪除的事件只限終止狀態，與 `finish` 更新的列（`processing`）不重疊。
+- 刪除超過 7 天的事件後，同一個 `webhookEventId` 理論上可以再被記錄一次（事件去重只在保存期限內有效）；LINE 後台的 Webhook redelivery 維持關閉，
+  正常情況不會在 7 天後重送。
+- `expire` 與 `purge` 共用 `/home/youbike/line-cleanup.lock`：`expire` 用 `flock -n`（被擋下就跳過，5 分鐘後再跑），`purge` 用 `flock -w 60`
+  （最多等 60 秒；跳過時等隔天，不另外重試）。手動執行也用同一個鎖檔（見〈手動執行〉）。
+
+#### 日誌格式（`/home/youbike/logs/line-cleanup.log`）
+
+程式每次執行一行 JSON，只含步驟名稱、筆數與失敗資訊，不含 `user_hash`、事件 ID 或連線字串：
+
+```
+{"task":"expire","result":"ok","expired":0}
+{"task":"purge","result":"ok","usage_cutoff":"2026-11-06","expired":0,"events_deleted":12,"user_usage_deleted":3,"global_usage_deleted":1}
+{"task":"expire","result":"failed","failed_step":"expire","commit_state":"not_committed","error":"LockNotAvailable","sqlstate":"55P03"}
+{"task":"purge","result":"failed","usage_cutoff":"2026-11-06","expired":0,"failed_step":"purge_events","commit_state":"unknown","error":"OperationalError"}
+```
+
+失敗時的欄位：
+
+| 欄位 | 意義 |
+|---|---|
+| `failed_step` | `connect`（取得設定或建立連線）、`configure`（設定逾時）、`expire`、`purge_events`、`purge_user_usage`、`purge_global_usage` |
+| `commit_state` | 只有資料步驟才有。`not_committed`：失敗在 COMMIT 之前，這一步沒有送出 COMMIT，不會生效。`unknown`：SQL 已執行、失敗在 COMMIT 階段（例如連線中斷），**無法確定是否已提交**，不宣稱已提交或已回滾；重跑即可 |
+| 筆數欄位 | 只記 COMMIT 已確認成功的步驟；失敗的步驟與之後沒有執行的步驟都不寫 |
+| `error`、`sqlstate` | 例外類別與 SQLSTATE；不記例外訊息（資料庫訊息可能帶出資料列內容） |
+| `detail` | 只有設定不完整時（沒有 `YOUBIKE_DATABASE_URL`）才有 |
+
+crontab 另外寫的兩種非 JSON 行：
+
+| 行 | 結束碼 | 意義 |
+|---|---|---|
+| `<UTC 時間> skipped: line_cleanup_job <工作>` | 75 | 另一次清理還在執行（被 `flock` 擋下） |
+| `<UTC 時間> abnormal exit=<碼>: line_cleanup_job <工作>` | 0、1、75 以外 | 124＝超過 180 秒被 TERM；137＝TERM 後 10 秒仍未結束被 KILL；2＝參數錯誤；其他＝`flock`／`timeout`／`cd` 本身失敗。這種情況程式通常沒有寫 JSON |
+
+需要細節時，在 VM 上照下面〈手動執行〉跑一次，並看 PostgreSQL 的日誌（`sudo tail -n 50 /var/log/postgresql/postgresql-16-main.log`）。
+
+#### 安裝（部署 LLM 時一起做）
+
+前提：
+
+1. `/home/youbike/youbike-data-mvp` 要更新到含 `src/line_cleanup_job.py` 的 commit（照〈更新程式（擷取與 4C，`/home/youbike`）〉，鎖定完整 SHA）。
+   這個 checkout 同時是擷取與 4C 的程式；更新後擷取、4C 也會換成新版，要一起確認〈確認運作〉。
+   清理工作只需要 `psycopg`，`.venv` 已經有，不需要重新 `pip install`。
+2. 三張 LINE 資料表的擁有者是 `youbike`（唯讀確認）：
+
+   ```bash
+   sudo -u youbike -H psql -d youbike -Atc "SELECT tablename, tableowner FROM pg_tables WHERE tablename LIKE 'line\_%' ORDER BY 1"
+   ```
+
+   應該看到三行，第二欄都是 `youbike`。
+
+步驟：
+
+1. 手動執行（見下一節）兩個工作各一次，結果都是 `"result":"ok"`、`exit=0`。
+2. 照 D0 第 4 步重新安裝 crontab（`sudo crontab -u youbike /home/youbike/youbike-data-mvp/deploy/crontab.txt`），再用 `sudo crontab -u youbike -l` 確認多了兩行 `line_cleanup_job.py`。
+3. logrotate 不用改：`logs/*.log` 已經包含 `line-cleanup.log`。
+
+#### 手動執行
+
+和 cron 用同一個鎖檔與同樣的 `timeout`，避免和排程同時執行；輸出直接顯示在畫面上（不寫日誌檔）：
+
+```bash
+sudo -u youbike -H bash -c 'cd /home/youbike/youbike-data-mvp && YOUBIKE_DATABASE_URL=postgresql:///youbike flock -n -E 75 /home/youbike/line-cleanup.lock timeout -k 10 180 .venv/bin/python src/line_cleanup_job.py expire; echo "exit=$?"'
+sudo -u youbike -H bash -c 'cd /home/youbike/youbike-data-mvp && YOUBIKE_DATABASE_URL=postgresql:///youbike flock -n -E 75 /home/youbike/line-cleanup.lock timeout -k 10 180 .venv/bin/python src/line_cleanup_job.py purge; echo "exit=$?"'
+```
+
+| 最後一行 | 意義 |
+|---|---|
+| `exit=0` | 成功，上一行是 `"result":"ok"` 的 JSON |
+| `exit=1` | 失敗，上一行 JSON 的 `failed_step`／`commit_state` 說明在哪一步 |
+| `exit=75` | 排程中的清理正在執行，這次沒有執行；等 1 分鐘再試 |
+| `exit=124`／`exit=137` | 超過 180 秒被終止（沒有 JSON） |
+
+`purge` 會真的刪除超過保存期限的資料；第一次部署時表內資料都在 7 天內，刪除筆數應該是 0。
+
+#### 驗收
+
+- 安裝 crontab 後等 6 分鐘：`tail -n 3 /home/youbike/logs/line-cleanup.log` 至少一行 `"task":"expire","result":"ok"`。
+- 隔天臺北 03:33 之後：日誌有一行 `"task":"purge","result":"ok"`。
+- 沒有失敗與異常：`grep -cE '"result":"failed"|abnormal exit' /home/youbike/logs/line-cleanup.log` 為 0。
+
+#### 回滾
+
+把兩行 `line_cleanup_job.py` 前面加 `#`（`sudo crontab -u youbike -e`），或重新安裝舊版的 `crontab.txt`。
+停用排程只會停止**之後**的清理：逾時事件會維持 `processing`、舊資料不再刪除，不影響 API；**已經提交的 DELETE 無法復原**
+（被刪除的事件與用量不會回來）。清理工作不改 schema、不改權限。
+
 ### 已知限制
 
 - **限流時間窗**：以 `floor(Unix 秒數 / 60)` 計算，對齊整分鐘（固定時間窗）；跨分鐘連傳時，計數會分到兩個時間窗，最多可在短時間內通過 2 倍上限。符合設計。
@@ -1708,5 +1825,5 @@ printf "%s" "$L" | grep . | sort | uniq -c | sort -rn || true
 - **站名查詢**（B1a、B1a-2）：查詢前會去掉回覆標題的「（行政區）」與附近查詢的「 約 N 公尺」，但行政區不當查詢條件，
   仍是站名子字串搜尋、依站名排序取前 5 筆；沒有行政區的站，附近查詢標題不處理。
 - **測試範圍**：資料庫失敗以假物件模擬（`record`、`mark_processing`、`finish` 丟例外），沒有模擬「PostgreSQL 已 COMMIT、回應卻在途中斷線」；
-  這是事件處理 at-most-once 設計本身的限制。`mark_processing` 失敗時，事件實際狀態不確定（可能仍是 received），由清理工作處理。
+  這是事件處理 at-most-once 設計本身的限制。`mark_processing` 失敗時，事件實際狀態不確定（可能仍是 received），由清理工作（〈LINE 清理排程〉的 `expire`）處理。
 - **unit 檔註解過時**：`youbike-api.service` 開頭的「LINE 金鑰…本檔不建立該檔案」寫於 API-3，下次修改 unit 檔時一併更新；不影響執行。

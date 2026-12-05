@@ -25,3 +25,15 @@ YOUBIKE_DATABASE_URL=postgresql:///youbike
 # flock -n：上一次 4C 還沒結束就跳過（同槽互斥另由資料庫的同槽鎖保證）。
 # -E 75：只有「被鎖擋下」時結束碼為 75，此時另寫一行 skipped；4C 本身失敗（結束碼 1）不會被誤記為 skipped。
 1-59/5 * * * * cd /home/youbike/youbike-data-mvp && flock -n -E 75 /home/youbike/snapshot.lock .venv/bin/python src/snapshot_job.py >> /home/youbike/logs/snapshot.log 2>&1; [ $? -ne 75 ] || echo "$(date -u +\%Y-\%m-\%dT\%H:\%M:\%SZ) skipped: previous snapshot_job still running" >> /home/youbike/logs/snapshot.log
+
+# LINE 清理（src/line_cleanup_job.py；以資料表擁有者 youbike 執行，API 角色沒有 DELETE 權限）。
+# - expire：每 5 分鐘的第 2 分鐘（第 2、7、12…57 分），received／processing 超過 5 分鐘的事件改為 failed。
+#   錯開 4C（第 1、6…分），兩者不搶同一分鐘。
+# - purge：每天 UTC 19:33（臺北 03:33），先 expire，再刪除超過 7 天的終止事件與早於「臺北今天 − 30 天」的每日用量。
+# - 兩者共用 line-cleanup.lock：expire 用 -n（被擋下就跳過，5 分鐘後再跑）；purge 用 -w 60（最多等 60 秒，跳過就等隔天）。
+# - timeout -k 10 180 放在 flock 裡面：整體執行超過 180 秒送 TERM、再 10 秒送 KILL；程序結束後 flock 跟著結束並釋放鎖。
+#   這是防禦性的整體時間上限，不保證能中斷所有 OS 層級的不可中斷等待。
+# - 結束碼：0、1 由程式自己寫一行 JSON；75＝被鎖擋下（skipped）；其他（124 timeout、137 KILL、2 參數錯誤等）
+#   另寫一行 abnormal exit=<碼>（不是 JSON）。
+2-59/5 * * * * cd /home/youbike/youbike-data-mvp && flock -n -E 75 /home/youbike/line-cleanup.lock timeout -k 10 180 .venv/bin/python src/line_cleanup_job.py expire >> /home/youbike/logs/line-cleanup.log 2>&1; rc=$?; case $rc in 0|1) ;; 75) echo "$(date -u +\%Y-\%m-\%dT\%H:\%M:\%SZ) skipped: line_cleanup_job expire" >> /home/youbike/logs/line-cleanup.log ;; *) echo "$(date -u +\%Y-\%m-\%dT\%H:\%M:\%SZ) abnormal exit=$rc: line_cleanup_job expire" >> /home/youbike/logs/line-cleanup.log ;; esac
+33 19 * * * cd /home/youbike/youbike-data-mvp && flock -w 60 -E 75 /home/youbike/line-cleanup.lock timeout -k 10 180 .venv/bin/python src/line_cleanup_job.py purge >> /home/youbike/logs/line-cleanup.log 2>&1; rc=$?; case $rc in 0|1) ;; 75) echo "$(date -u +\%Y-\%m-\%dT\%H:\%M:\%SZ) skipped: line_cleanup_job purge" >> /home/youbike/logs/line-cleanup.log ;; *) echo "$(date -u +\%Y-\%m-\%dT\%H:\%M:\%SZ) abnormal exit=$rc: line_cleanup_job purge" >> /home/youbike/logs/line-cleanup.log ;; esac
