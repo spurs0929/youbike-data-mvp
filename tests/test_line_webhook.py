@@ -33,6 +33,7 @@ from line_commands import (
     UNAVAILABLE_TEXT,
     UNSUPPORTED_TEXT,
 )
+from line_dispatch import InlineDispatcher
 from line_store import InMemoryLineEventStore
 from line_webhook import (
     MAX_BODY_BYTES,
@@ -171,6 +172,7 @@ def make_client(
     key=USER_HASH_KEY,
     limiter=_DEFAULT_LIMITER,
     monotonic=None,
+    dispatcher=None,
 ):
     if repository is None:
         repository = InMemoryStationRepository(STATIONS)
@@ -178,6 +180,9 @@ def make_client(
         store = InMemoryLineEventStore(clock=lambda: NOW)
     if limiter is _DEFAULT_LIMITER:
         limiter = InMemoryRateLimiter(limit=1000)  # 一般測試不受限流影響
+    if dispatcher is None:
+        # 預設在請求內直接執行背景任務，讓結果在 TestClient 返回前就確定
+        dispatcher = InlineDispatcher()
     extra = {} if monotonic is None else {"monotonic": monotonic}
     app = FastAPI()
     app.include_router(
@@ -188,6 +193,7 @@ def make_client(
             user_hash_key=key,
             rate_limiter=limiter,
             reply_func=reply,
+            dispatcher=dispatcher,
             clock=lambda: NOW,
             **extra,
         )
@@ -426,7 +432,7 @@ def test_reply_failure_is_logged_and_still_returns_200(caplog):
     assert [token for token, _ in spy.calls] == ["rt-a", "rt-b", "rt-c"]
     assert "ApiException，status=400" in caplog.text
     assert "RuntimeError" in caplog.text
-    assert "事件 3 筆，回覆 1 筆" in caplog.text
+    assert "事件 3 筆，交給背景處理 3 筆" in caplog.text
 
 
 def test_reply_text_is_truncated_to_line_limit():
@@ -630,6 +636,46 @@ class RecordingRepository(InMemoryStationRepository):
         return super().search_by_name(keyword, limit)
 
 
+class CountingDispatcher(InlineDispatcher):
+    """與 InlineDispatcher 相同，另外記錄 submit 次數；full=True 時一律拒絕（模擬滿載）。"""
+
+    def __init__(self, full=False):
+        super().__init__()
+        self.full = full
+        self.submitted = 0
+
+    def submit(self, task, on_cancel=None):
+        self.submitted += 1
+        if self.full:
+            return False
+        return super().submit(task, on_cancel)
+
+
+class CancellingDispatcher:
+    """模擬排隊中被取消（服務關閉）：不執行任務，只呼叫取消通知。"""
+
+    def submit(self, task, on_cancel=None):
+        if on_cancel is not None:
+            on_cancel()
+        return True
+
+    def shutdown(self):
+        pass
+
+
+class SequenceClock:
+    """依序回傳給定的值，用完後一直回傳最後一個（可控制的 monotonic）。"""
+
+    def __init__(self, *values):
+        self.values = list(values)
+        self.calls = 0
+
+    def __call__(self):
+        value = self.values[min(self.calls, len(self.values) - 1)]
+        self.calls += 1
+        return value
+
+
 class BrokenStore(InMemoryLineEventStore):
     """指定的方法丟出例外或回傳固定值。"""
 
@@ -640,8 +686,10 @@ class BrokenStore(InMemoryLineEventStore):
             "mark_processing": mark_processing,
             "finish": finish,
         }
+        self.accessed = []  # 依序記錄被呼叫的方法名稱（用來確認「不再存取資料庫」）
 
     def _apply(self, name, original, *args):
+        self.accessed.append(name)
         value = self.behaviour[name]
         if isinstance(value, BaseException):
             raise value
@@ -703,7 +751,7 @@ def test_duplicate_event_id_in_one_request_replies_once(caplog):
         ("answered", "sent", "01SAME"),
         ("duplicate", "none", "01SAME"),
     ]
-    assert "事件 2 筆，回覆 1 筆" in caplog.text
+    assert "事件 2 筆，交給背景處理 1 筆" in caplog.text
 
 
 def test_skipped_events_are_recorded_as_done():
@@ -750,25 +798,38 @@ def test_unexpected_processing_error_marks_failed(monkeypatch, caplog):
 
 @pytest.mark.parametrize("method", ["record", "mark_processing"])
 @pytest.mark.parametrize(
-    "exc,expected",
+    "exc,outcome",
     [
-        (RepositoryUnavailableError("db down"), UNAVAILABLE_TEXT),
-        (RuntimeError('relation "line_webhook_events" does not exist'), ERROR_TEXT),
+        (RepositoryUnavailableError("db down"), "store_unavailable"),
+        (RuntimeError('relation "line_webhook_events" does not exist'), "store_error"),
     ],
 )
-def test_store_errors_reply_fixed_text_without_querying(method, exc, expected, caplog):
+def test_store_errors_fail_closed_without_dispatch_reply_or_query(
+    method, outcome, exc, caplog
+):
+    # F-1：冪等寫入失敗 → 不交給分派器、不呼叫 Reply API、不查詢；同批後面的事件不存取資料庫
     spy = SpyReply()
     repository = RecordingRepository()
     store = BrokenStore(**{method: exc})
+    dispatcher = CountingDispatcher()
     with caplog.at_level(logging.INFO, logger="line_webhook"):
         response = post(
-            make_client(reply=spy, repository=repository, store=store),
-            payload(text_event("市政府"), follow_event()),
+            make_client(
+                reply=spy, repository=repository, store=store, dispatcher=dispatcher
+            ),
+            payload(
+                text_event("市政府"),
+                text_event("說明", reply_token="rt-2", event_id="E2"),
+                follow_event(),
+            ),
         )
     assert response.status_code == 200
-    # 訊息事件回固定訊息；follow 沒有要回覆的內容；都不查詢
-    assert spy.calls == [("reply-token-1", expected)]
+    assert dispatcher.submitted == 0
+    assert spy.calls == []
     assert repository.queries == 0
+    # 只有第一個事件存取資料庫（失敗那一步為止）
+    assert store.accessed == (["record"] if method == "record" else ["record", method])
+    assert [o[:2] for o in outcomes(caplog)] == [(outcome, "none")] * 3
     message = {"record": "事件紀錄寫入失敗", "mark_processing": "事件狀態更新失敗"}[
         method
     ]
@@ -1263,14 +1324,14 @@ OUTCOME_CASES = [
         lambda: text_event("說明"),
         {"store": lambda: BrokenStore(record=RepositoryUnavailableError("x"))},
         "store_unavailable",
-        "sent",
+        "none",
     ),
     (
         "store-error",
         lambda: text_event("說明"),
         {"store": lambda: BrokenStore(mark_processing=RuntimeError("x"))},
         "store_error",
-        "sent",
+        "none",
     ),
     (
         "store-unavailable-follow",
@@ -1318,6 +1379,46 @@ OUTCOME_CASES = [
         },
         "answered",
         "failed",
+    ),
+    (
+        "dispatch-full",
+        lambda: text_event("說明"),
+        {"dispatcher": lambda: CountingDispatcher(full=True)},
+        "dispatch_full",
+        "none",
+    ),
+    (
+        "dispatch-full-unrecorded",
+        lambda: text_event("說明"),
+        {
+            "dispatcher": lambda: CountingDispatcher(full=True),
+            "store": lambda: BrokenStore(finish=RepositoryUnavailableError("x")),
+        },
+        "dispatch_full_unrecorded",
+        "none",
+    ),
+    (
+        "dispatch-cancelled",
+        lambda: text_event("說明"),
+        {"dispatcher": lambda: CancellingDispatcher()},
+        "dispatch_cancelled",
+        "none",
+    ),
+    (
+        "deadline-expired",
+        lambda: text_event("說明"),
+        # monotonic 依序：收到請求 0 → 背景開始 51（超過 50 秒）
+        {"monotonic": lambda: SequenceClock(0.0, 51.0)},
+        "deadline_expired",
+        "none",
+    ),
+    (
+        "reply-expired",
+        lambda: text_event("說明"),
+        # 收到請求 0 → 背景開始 10 → 回覆前 51
+        {"monotonic": lambda: SequenceClock(0.0, 10.0, 51.0)},
+        "reply_expired",
+        "none",
     ),
 ]
 
@@ -1402,7 +1503,7 @@ def test_multi_event_webhook_logs_one_outcome_per_event_in_order(caplog):
         ("duplicate", "none", "E1"),
         ("unsupported", "sent", "01EVT2"),
     ]
-    assert "事件 5 筆，回覆 2 筆" in caplog.text  # 回覆數＝reply=sent 的數量
+    assert "事件 5 筆，交給背景處理 4 筆" in caplog.text  # 交給分派器的事件數
 
 
 def test_outcome_levels(caplog):
@@ -1515,9 +1616,9 @@ def test_record_failure_warning_is_throttled_but_every_event_is_handled(caplog):
     assert len(warnings) == 2
     assert "RepositoryUnavailableError" in warnings[0] and "略過 0 次" in warnings[0]
     assert "略過 5 次" in warnings[1]
-    # 節流只影響日誌：7 則都回固定訊息、都有 outcome、都不查詢
-    assert [text for _, text in spy.calls] == [UNAVAILABLE_TEXT] * 7
-    assert [o[:2] for o in outcomes(caplog)] == [("store_unavailable", "sent")] * 7
+    # 節流只影響日誌：7 則都有 outcome；fail closed：都不回覆、都不查詢
+    assert spy.calls == []
+    assert [o[:2] for o in outcomes(caplog)] == [("store_unavailable", "none")] * 7
     assert repository.queries == 0
 
 
@@ -1605,10 +1706,10 @@ def test_record_and_mark_processing_failures_are_told_apart(caplog):
             post(client, payload(event))
     assert len(_store_warnings(caplog, STEP_WARNING["record"])) == 1
     assert len(_store_warnings(caplog, STEP_WARNING["mark_processing"])) == 1
-    # 原本的語意不變：兩種都回固定訊息、不查詢、outcome 相同
-    assert [text for _, text in spy.calls] == [UNAVAILABLE_TEXT, UNAVAILABLE_TEXT]
+    # 兩種都 fail closed：不回覆、不查詢、outcome 相同
+    assert spy.calls == []
     assert repository.queries == 0
-    assert [o[:2] for o in outcomes(caplog)] == [("store_unavailable", "sent")] * 2
+    assert [o[:2] for o in outcomes(caplog)] == [("store_unavailable", "none")] * 2
     assert "01RL0000" not in store.events  # record 失敗：沒有寫入
     assert "01RL0001" in store.events  # mark_processing 失敗：事件已寫入
 
@@ -1778,3 +1879,352 @@ def test_webhook_is_not_in_openapi_schema():
     app = app_main.create_app_with_pool(TinyPool(), line_config=CONFIG)
     assert WEBHOOK_PATH not in app.openapi()["paths"]
     assert "/stations" in app.openapi()["paths"]
+
+
+# ---------------------------------------------------------------- C2b-2a：分派、fail closed、期限
+
+
+class AccessLogStore(InMemoryLineEventStore):
+    """記錄每一次資料庫存取（方法, event_id）；fail={"finish": {"E2"}} 讓指定事件的那一步丟例外。"""
+
+    def __init__(self, fail=None, before=None):
+        super().__init__(clock=lambda: NOW)
+        self.fail = {name: set(ids) for name, ids in (fail or {}).items()}
+        self.before = before or {}  # 方法名稱 → 呼叫前要執行的函式（例如推進時鐘）
+        self.access = []
+
+    def _step(self, name, event_id):
+        self.access.append((name, event_id))
+        if name in self.before:
+            self.before[name]()
+        if event_id in self.fail.get(name, ()):
+            raise RepositoryUnavailableError("db down with secret detail")
+
+    def record(self, event_id, *args):
+        self._step("record", event_id)
+        return super().record(event_id, *args)
+
+    def mark_processing(self, event_id):
+        self._step("mark_processing", event_id)
+        return super().mark_processing(event_id)
+
+    def finish(self, event_id, status):
+        self._step("finish", event_id)
+        return super().finish(event_id, status)
+
+
+class DeferredDispatcher:
+    """接受前 capacity 個任務但先不執行（run_pending() 才執行），之後一律拒絕（模擬滿載）。
+
+    before_run：執行任務前呼叫（例如推進時鐘，模擬排隊等待）。
+    """
+
+    def __init__(self, capacity, before_run=None):
+        self.capacity = capacity
+        self.before_run = before_run
+        self.pending = []
+        self.submitted = 0
+
+    def submit(self, task, on_cancel=None):
+        self.submitted += 1
+        if len(self.pending) >= self.capacity:
+            return False
+        self.pending.append(task)
+        return True
+
+    def run_pending(self):
+        tasks, self.pending = self.pending, []
+        for task in tasks:
+            if self.before_run is not None:
+                self.before_run()
+            task()
+
+    def shutdown(self):
+        pass
+
+
+class ManualClock:
+    """可控制的 monotonic：advance() 推進。"""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+def test_full_dispatcher_writes_failed_and_does_not_reply(caplog):
+    spy = SpyReply()
+    store = AccessLogStore()
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        response = post(
+            make_client(reply=spy, store=store, dispatcher=DeferredDispatcher(0)),
+            payload(text_event("說明", event_id="E1")),
+        )
+    assert response.status_code == 200
+    assert spy.calls == []
+    assert store.status_of("E1") == "failed"
+    assert store.access == [
+        ("record", "E1"),
+        ("mark_processing", "E1"),
+        ("finish", "E1"),
+    ]
+    assert outcomes(caplog) == [("dispatch_full", "none", "E1")]
+
+
+def test_failed_write_on_full_dispatcher_stops_db_access_for_rest_of_request(caplog):
+    # F-2（A）：滿載時寫 failed 失敗 → 同一請求其餘事件不存取資料庫、不分派、不回覆；
+    # 不重試；已分派的事件照常處理（不被取消）；留下可追蹤的日誌。
+    spy = SpyReply()
+    repository = RecordingRepository()
+    store = AccessLogStore(fail={"finish": {"E2"}})
+    dispatcher = DeferredDispatcher(capacity=1)
+    client = make_client(
+        reply=spy, repository=repository, store=store, dispatcher=dispatcher
+    )
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        response = post(
+            client,
+            payload(
+                text_event("市政府", reply_token="rt-1", event_id="E1"),
+                text_event("說明", reply_token="rt-2", event_id="E2"),
+                text_event("說明", reply_token="rt-3", event_id="E3"),
+                follow_event(),
+            ),
+        )
+    assert response.status_code == 200
+    # E1 已分派（尚未執行）；E2 滿載、寫 failed 失敗（只試一次）；E3、follow 不存取資料庫
+    assert store.access == [
+        ("record", "E1"),
+        ("mark_processing", "E1"),
+        ("record", "E2"),
+        ("mark_processing", "E2"),
+        ("finish", "E2"),
+    ]
+    assert dispatcher.submitted == 2  # E1 接受、E2 拒絕；E3、follow 沒有送進分派器
+    assert spy.calls == []
+    assert store.status_of("E2") == "processing"  # 由 expire_open() 補償
+    assert "E3" not in store.events
+    assert [o[:2] for o in outcomes(caplog)] == [
+        ("dispatch_full_unrecorded", "none"),
+        ("store_unavailable", "none"),
+        ("store_unavailable", "none"),
+    ]
+    (unrecorded,) = [r for r in outcome_records(caplog) if "E2" in r.getMessage()]
+    assert unrecorded.levelno == logging.WARNING
+    assert "事件狀態寫入失敗（RepositoryUnavailableError，event=E2）" in caplog.text
+    assert "secret detail" not in caplog.text
+
+    # 先前已分派的 E1 照常完成
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        dispatcher.run_pending()
+    assert outcomes(caplog) == [("answered", "sent", "E1")]
+    assert spy.calls and spy.calls[0][0] == "rt-1"
+    assert repository.queries == 1
+    assert store.status_of("E1") == "done"
+
+
+def test_store_failure_flag_does_not_leak_into_next_request(caplog):
+    # 故障標記只存在於當次請求：下一個獨立請求照常存取資料庫並處理
+    spy = SpyReply()
+    store = AccessLogStore(fail={"record": {"E1"}})
+    dispatcher = CountingDispatcher()
+    client = make_client(reply=spy, store=store, dispatcher=dispatcher)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        post(
+            client,
+            payload(
+                text_event("說明", event_id="E1"),
+                text_event("說明", reply_token="rt-2", event_id="E2"),
+            ),
+        )
+        post(client, payload(text_event("說明", reply_token="rt-3", event_id="E3")))
+    assert ("record", "E2") not in store.access
+    assert ("record", "E3") in store.access
+    assert dispatcher.submitted == 1
+    assert spy.calls == [("rt-3", HELP_TEXT)]
+    assert [o[:2] for o in outcomes(caplog)] == [
+        ("store_unavailable", "none"),
+        ("store_unavailable", "none"),
+        ("answered", "sent"),
+    ]
+    assert store.status_of("E3") == "done"
+
+
+def test_full_dispatcher_failure_flag_does_not_leak_into_next_request():
+    store = AccessLogStore(fail={"finish": {"E1"}})
+    dispatcher = DeferredDispatcher(capacity=0)
+    client = make_client(reply=SpyReply(), store=store, dispatcher=dispatcher)
+    post(client, payload(text_event("說明", event_id="E1")))
+    post(client, payload(text_event("說明", event_id="E2")))
+    assert ("finish", "E2") in store.access
+    assert store.status_of("E2") == "failed"
+
+
+@pytest.mark.parametrize(
+    "queue_s,expected", [(21.0, "deadline_expired"), (19.0, "answered")]
+)
+def test_deadline_counts_time_spent_before_200(queue_s, expected, caplog):
+    # 起點是收到請求時：record 花 30 秒（回 200 前）＋排隊 queue_s 秒。
+    # 30＋21＝51 > 50 → deadline_expired：不限流、不查詢、不回覆、failed。30＋19＝49 → 照常處理。
+    clock = ManualClock()
+    spy = SpyReply()
+    repository = RecordingRepository()
+    # limit=1：過期的任務若有限流，事後再 hit 一次就會是 EXCEEDED_FIRST
+    limiter = InMemoryRateLimiter(limit=1)
+    store = AccessLogStore(before={"record": lambda: clock.advance(30.0)})
+    dispatcher = DeferredDispatcher(1, before_run=lambda: clock.advance(queue_s))
+    client = make_client(
+        reply=spy,
+        repository=repository,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        monotonic=clock,
+    )
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        assert post(client, payload(text_event("市政府"))).status_code == 200
+        dispatcher.run_pending()
+    ((outcome, reply, _),) = outcomes(caplog)
+    assert outcome == expected
+    if expected == "deadline_expired":
+        assert (reply, spy.calls, repository.queries) == ("none", [], 0)
+        assert store.status_of("01EVT1") == "failed"
+        assert limiter.hit(user_hash(USER_ID, USER_HASH_KEY), NOW.timestamp()).name == (
+            "ALLOWED"
+        )
+    else:
+        assert reply == "sent" and repository.queries == 1
+        assert store.status_of("01EVT1") == "done"
+
+
+def test_reply_deadline_skips_reply_api_after_query(caplog):
+    clock = ManualClock()
+    spy = SpyReply()
+
+    class SlowRepository(RecordingRepository):
+        def search_by_name(self, keyword, limit=10):
+            clock.advance(51.0)  # 查詢本身拖過期限
+            return super().search_by_name(keyword, limit)
+
+    repository = SlowRepository()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    client = make_client(reply=spy, repository=repository, store=store, monotonic=clock)
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        post(client, payload(text_event("市政府")))
+    assert outcomes(caplog) == [("reply_expired", "none", "01EVT1")]
+    assert spy.calls == []
+    assert repository.queries == 1
+    assert store.status_of("01EVT1") == "done"
+
+
+def test_cancel_notification_does_not_touch_event_store(caplog):
+    store = AccessLogStore()
+    spy = SpyReply()
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        post(
+            make_client(reply=spy, store=store, dispatcher=CancellingDispatcher()),
+            payload(text_event("說明", event_id="E1")),
+        )
+    assert store.access == [("record", "E1"), ("mark_processing", "E1")]
+    assert store.status_of("E1") == "processing"
+    assert spy.calls == []
+    assert outcomes(caplog) == [("dispatch_cancelled", "none", "E1")]
+
+
+# ---------------------------------------------------------------- 真實的 BoundedDispatcher
+
+
+def test_response_is_sent_before_background_task_finishes():
+    # 分派器不是 BackgroundTasks：TestClient 不會等它。回應返回時背景任務還卡在 Reply API。
+    from line_dispatch import BoundedDispatcher
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def reply(reply_token, text):
+        started.set()
+        assert release.wait(timeout=10)
+        finished.set()
+
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    dispatcher = BoundedDispatcher(max_workers=1, max_in_flight=2, shutdown_wait_s=5)
+    try:
+        client = make_client(reply=reply, store=store, dispatcher=dispatcher)
+        begin = time.monotonic()
+        response = post(client, payload(text_event("說明", event_id="E-ASYNC")))
+        elapsed = time.monotonic() - begin
+        assert response.status_code == 200
+        assert started.wait(timeout=5)
+        assert not finished.is_set()
+        assert store.status_of("E-ASYNC") == "processing"
+        assert elapsed < 2.0
+    finally:
+        release.set()
+        dispatcher.shutdown()
+    assert finished.is_set()
+    assert store.status_of("E-ASYNC") == "done"
+
+
+def test_multi_event_webhook_is_not_serialized_by_slow_event():
+    from line_dispatch import BoundedDispatcher
+
+    release = threading.Event()
+    second_done = threading.Event()
+
+    def reply(reply_token, text):
+        if reply_token == "rt-slow":
+            assert release.wait(timeout=10)
+        else:
+            second_done.set()
+
+    dispatcher = BoundedDispatcher(max_workers=2, max_in_flight=4, shutdown_wait_s=5)
+    try:
+        client = make_client(reply=reply, dispatcher=dispatcher)
+        body = payload(
+            text_event("說明", reply_token="rt-slow", event_id="E1"),
+            text_event("說明", reply_token="rt-fast", event_id="E2"),
+        )
+        assert post(client, body).status_code == 200
+        assert second_done.wait(timeout=5)
+    finally:
+        release.set()
+        dispatcher.shutdown()
+
+
+def test_health_and_new_webhooks_respond_while_workers_are_busy():
+    from line_dispatch import BoundedDispatcher
+
+    release = threading.Event()
+
+    def stuck_reply(reply_token, text):
+        assert release.wait(timeout=10)
+
+    dispatcher = BoundedDispatcher(max_workers=1, max_in_flight=2, shutdown_wait_s=5)
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    try:
+        with make_client(
+            reply=stuck_reply, store=store, dispatcher=dispatcher
+        ) as client:
+            for index in range(3):
+                event = text_event(
+                    "說明", reply_token=f"rt-{index}", event_id=f"E{index}"
+                )
+                assert post(client, payload(event)).status_code == 200
+            assert client.get("/health").status_code == 200
+            # 第 3 個事件超過上限（1 執行中＋1 排隊）：明確拒絕
+            assert store.status_of("E2") == "failed"
+        release.set()
+        # 先等排隊中的 E1 執行完再關閉（關閉會取消仍在排隊的任務）
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and store.status_of("E1") != "done":
+            time.sleep(0.01)
+    finally:
+        release.set()
+        dispatcher.shutdown()
+    assert store.status_of("E0") == "done" and store.status_of("E1") == "done"

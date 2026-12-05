@@ -28,6 +28,14 @@
   /health 回 200、/ready 回 503；資料庫恢復後連線池在背景重連，/ready 轉回 200。
 - lifespan 結束時 close()，連線全部關閉。
 
+LINE 事件分派器（C2b-2a）：
+- create_app_with_pool() 建立一個全服務共用的 line_dispatch.BoundedDispatcher（執行緒 4、名額 16），
+  存在 app.state.line_dispatcher，交給 webhook 在回 200 後處理事件。
+- lifespan 結束時先 shutdown 分派器（停止接受新任務、取消排隊中的任務、等執行中的任務最多 5 秒），
+  再關閉連線池；分派器 shutdown 失敗時仍會關閉連線池。shutdown 會阻塞，放到執行緒池執行。
+- 「shutdown 在 5 秒內返回」不等於「程序在 5 秒內結束」：執行中的任務不會被強制終止。
+  SIGTERM 實測與 systemd TimeoutStopSec 驗證是部署前的阻擋條件。
+
 日誌（B1a）：create_production_app() 呼叫 configure_logging()。
 - 只把本專案的 logger（PROJECT_LOGGERS）設成 INFO；root logger 的等級不變（WARNING）。
 - 在 root 加一個輸出到 stderr（systemd 收進 journal）的 handler，過濾規則：
@@ -55,6 +63,7 @@ from psycopg_pool import ConnectionPool
 from starlette.concurrency import run_in_threadpool
 
 from api import create_app
+from line_dispatch import BoundedDispatcher, Dispatcher
 from line_store import PooledLineEventStore
 from line_webhook import (
     USER_HASH_KEY_ENV,
@@ -85,6 +94,7 @@ PROJECT_LOGGERS = (
     "api",
     "app_main",
     "line_commands",
+    "line_dispatch",
     "line_store",
     "line_webhook",
     "rate_limiter",
@@ -154,13 +164,17 @@ def create_app_with_pool(
     line_config: LineConfig | None = None,
     user_hash_key: bytes | None = None,
     rate_limiter: RateLimiter | None = None,
+    dispatcher: Dispatcher | None = None,
 ) -> FastAPI:
-    """以指定的連線池建立 app；lifespan 負責開啟與關閉連線池。
+    """以指定的連線池建立 app；lifespan 負責開啟與關閉連線池、關閉分派器。
 
-    line_config、user_hash_key 或 rate_limiter 為 None 時 /line/webhook 一律 503（fail closed）。clock 只供測試注入。
+    line_config、user_hash_key 或 rate_limiter 為 None 時 /line/webhook 一律 503（fail closed）。
+    clock、dispatcher 只供測試注入；dispatcher 為 None 時建立 BoundedDispatcher（預設數值）。
     """
     repo_kwargs = {} if clock is None else {"clock": clock}
     repository = PooledStationRepository(pool, **repo_kwargs)
+    if dispatcher is None:
+        dispatcher = BoundedDispatcher()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -168,8 +182,11 @@ def create_app_with_pool(
         try:
             yield
         finally:
-            # close() 會等背景工作結束，放到執行緒執行，不卡住事件迴圈。
-            await run_in_threadpool(pool.close)
+            # 順序：先停分派器（背景任務還會用連線池），再關閉連線池；兩者都會阻塞，放到執行緒執行。
+            try:
+                await run_in_threadpool(dispatcher.shutdown)
+            finally:
+                await run_in_threadpool(pool.close)
 
     app = create_app(repository, readiness_check=repository.ping, lifespan=lifespan)
     app.include_router(
@@ -179,9 +196,11 @@ def create_app_with_pool(
             event_store=PooledLineEventStore(pool),
             user_hash_key=user_hash_key,
             rate_limiter=rate_limiter,
+            dispatcher=dispatcher,
         )
     )
     app.state.pool = pool
+    app.state.line_dispatcher = dispatcher
     return app
 
 

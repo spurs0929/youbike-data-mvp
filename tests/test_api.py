@@ -495,6 +495,72 @@ def test_lifespan_opens_without_waiting_and_closes_pool():
     assert pool.close_calls == 1
 
 
+class RecordingDispatcher:
+    """記錄 shutdown 的呼叫順序與執行緒；可指定 shutdown 丟例外。"""
+
+    def __init__(self, events, error=None):
+        self.events = events
+        self.error = error
+        self.threads = []
+
+    def submit(self, task, on_cancel=None):
+        return False
+
+    def shutdown(self):
+        import threading
+
+        self.threads.append(threading.current_thread().name)
+        self.events.append("dispatcher.shutdown")
+        if self.error is not None:
+            raise self.error
+
+
+class OrderedPool(FakePool):
+    def __init__(self, events):
+        super().__init__()
+        self.events = events
+
+    def close(self):
+        self.events.append("pool.close")
+        super().close()
+
+
+def test_lifespan_shuts_down_dispatcher_before_closing_pool():
+    events = []
+    dispatcher = RecordingDispatcher(events)
+    pool = OrderedPool(events)
+    with TestClient(app_main.create_app_with_pool(pool, dispatcher=dispatcher)):
+        assert events == []
+    assert events == ["dispatcher.shutdown", "pool.close"]
+    # 阻塞的 shutdown 在執行緒池執行，不在事件迴圈的執行緒
+    assert dispatcher.threads and dispatcher.threads[0] != "MainThread"
+
+
+def test_pool_is_closed_even_if_dispatcher_shutdown_fails():
+    events = []
+    pool = OrderedPool(events)
+    dispatcher = RecordingDispatcher(events, error=RuntimeError("boom"))
+    app = app_main.create_app_with_pool(pool, dispatcher=dispatcher)
+    with pytest.raises(RuntimeError, match="boom"), TestClient(app):
+        pass
+    assert events == ["dispatcher.shutdown", "pool.close"]
+    assert pool.close_calls == 1
+
+
+def test_default_dispatcher_is_shared_bounded_dispatcher():
+    from line_dispatch import MAX_IN_FLIGHT, BoundedDispatcher
+
+    app = app_main.create_app_with_pool(FakePool())
+    dispatcher = app.state.line_dispatcher
+    assert isinstance(dispatcher, BoundedDispatcher)
+    assert repr(dispatcher) == f"BoundedDispatcher(in_flight=0/{MAX_IN_FLIGHT})"
+    dispatcher.shutdown()
+
+
+def test_line_dispatch_logger_is_a_project_logger():
+    assert "line_dispatch" in app_main.PROJECT_LOGGERS
+
+
 def test_ready_uses_the_same_pool():
     pool = FakePool()
     with TestClient(app_main.create_app_with_pool(pool)) as c:
