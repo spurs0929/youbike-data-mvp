@@ -21,7 +21,10 @@ import uuid
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 from test_line_webhook import (
+    CONFIG,
+    USER_HASH_KEY,
     SpyReply,
     make_client,
     outcomes,
@@ -30,7 +33,11 @@ from test_line_webhook import (
     text_event,
 )
 
+import app_main
+from line_dispatch import BoundedDispatcher, InlineDispatcher
+from line_llm import LlmGate
 from line_store import PooledLineEventStore
+from rate_limiter import InMemoryRateLimiter
 
 try:
     import psycopg
@@ -92,22 +99,28 @@ def status_of(schema, event_id):
     return None if row is None else row[0]
 
 
-class CountingInline:
+class CountingInline(InlineDispatcher):
     """在請求內直接執行任務並計數；full=True 時一律拒絕。"""
 
     def __init__(self, full=False):
+        super().__init__()
         self.full = full
         self.submitted = 0
+        self.events = []
 
     def submit(self, task, on_cancel=None):
         self.submitted += 1
         if self.full:
             return False
-        task()
-        return True
+        return super().submit(task, on_cancel)
 
-    def shutdown(self):
-        pass
+    def close(self):
+        self.events.append("dispatcher.close")
+        super().close()
+
+    def wait(self, timeout):
+        self.events.append("dispatcher.wait")
+        return super().wait(timeout)
 
 
 def ids(prefix, n):
@@ -220,8 +233,6 @@ def test_statement_timeout_fails_closed_without_leaking_sql_message(schema, capl
 
 def test_new_webhook_is_accepted_while_background_task_is_stuck(schema):
     # 背景任務卡在 Reply API 時，新的請求仍很快回 200 並寫入 processing
-    from line_dispatch import BoundedDispatcher
-
     pool = make_pool(schema, max_size=3)
     release = threading.Event()
 
@@ -248,3 +259,104 @@ def test_new_webhook_is_accepted_while_background_task_is_stuck(schema):
         pool.close()
     assert status_of(schema, first) == "done"
     assert status_of(schema, second) == "done"
+
+
+@pytest.mark.parametrize("stubborn_model", [False, True], ids=["L2", "K3"])
+def test_l2_k3_background_task_can_finish_during_or_after_drain(
+    schema, monkeypatch, caplog, stubborn_model
+):
+    pool = make_pool(schema)
+    release = threading.Event()
+    entered = threading.Event()
+    close_calls = []
+    gate = LlmGate() if stubborn_model else None
+    dispatcher = BoundedDispatcher()
+    event_id = ids("DRAIN", 1)[0]
+    original_router = app_main.create_line_router
+
+    class Model:
+        def create(self):
+            entered.set()
+            assert release.wait(timeout=10)
+
+        def close(self):
+            close_calls.append(threading.current_thread().daemon)
+
+    model = Model() if stubborn_model else None
+
+    def reply(_token, _text):
+        if model is None:
+            entered.set()
+            assert release.wait(timeout=10)
+        else:
+            permit = gate.try_admit("test-user")
+            try:
+                with permit.model_call():
+                    model.create()
+            finally:
+                permit.release()
+
+    def router(*args, **kwargs):
+        return original_router(*args, **kwargs, reply_func=reply)
+
+    monkeypatch.setattr(app_main, "create_line_router", router)
+    app = app_main.create_app_with_pool(
+        pool,
+        line_config=CONFIG,
+        user_hash_key=USER_HASH_KEY,
+        rate_limiter=InMemoryRateLimiter(limit=100),
+        dispatcher=dispatcher,
+        llm_gate=gate,
+        llm_client=model,
+    )
+    original_wait = dispatcher.wait
+    shutdown_counts = []
+
+    def wait(timeout):
+        assert not app.state.pool.stats().closing
+        assert not pool.closed
+        if model is None:
+            release.set()
+        remaining = original_wait(timeout if model is None else 0)
+        shutdown_counts.append(remaining)
+        if remaining == 0:
+            assert status_of(schema, event_id) == "done"
+        return remaining
+
+    monkeypatch.setattr(dispatcher, "wait", wait)
+    try:
+        with TestClient(app) as client:
+            assert (
+                post(client, payload(text_event("說明", event_id=event_id))).status_code
+                == 200
+            )
+            assert entered.wait(timeout=5)
+            assert status_of(schema, event_id) == "processing"
+
+        assert shutdown_counts == [int(stubborn_model)]
+        assert pool.closed is not stubborn_model
+        if stubborn_model:
+            assert close_calls == [True]
+            assert status_of(schema, event_id) == "processing"
+            assert not app.state.pool.stats().closing
+            assert (
+                len(
+                    [
+                        record
+                        for record in caplog.records
+                        if record.name == "app_main"
+                        and record.levelno == logging.WARNING
+                    ]
+                )
+                == 1
+            )
+            release.set()
+            assert original_wait(5) == 0
+            assert gate.stats().active_calls == gate.stats().permits == 0
+        assert status_of(schema, event_id) == "done"
+        assert "PoolClosed" not in caplog.text
+    finally:
+        release.set()
+        dispatcher.close()
+        original_wait(5)
+        pool.close()

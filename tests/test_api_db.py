@@ -14,6 +14,8 @@
 - 連線中斷轉為 RepositoryUnavailableError，之後連線池換新連線。
 - lifespan 結束後連線池關閉、連線全部釋放。
 - 資料庫離線 → /ready 503；恢復 → 200（以本檔的 TCP 轉送器模擬資料庫斷線）。
+- TrackedPool（C2b-2a Patch 2a，C-1）：借不到連線、交易例外時借用數不洩漏；
+  close＋wait 歸零後才關閉真實連線池，之後的借用不碰資料庫。
 
 每個測試以唯一的 application_name 建立自己的連線池，從 pg_stat_activity 只看自己的連線。
 """
@@ -30,7 +32,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app_main
-from repository import PooledStationRepository, RepositoryUnavailableError
+from repository import (
+    PooledStationRepository,
+    RepositoryUnavailableError,
+    TrackedPool,
+)
 
 try:
     import psycopg
@@ -477,3 +483,86 @@ def test_nul_rejected_before_postgres(schema, app_name, caplog):
         assert client.get("/stations", params={"q": "台北101"}).json()["count"] == 1
     assert all(chr(0) not in r.getMessage() for r in caplog.records)
     assert not any("DataError" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# TrackedPool＋真實連線池（C2b-2a Patch 2a，C-1）
+# ---------------------------------------------------------------------------
+
+
+def test_tracked_pool_queries_through_real_pool(schema, admin, app_name):
+    pool = make_pool(pool_conninfo(schema), app_name, timeout=2)
+    pool.open(wait=True)
+    try:
+        tracked = TrackedPool(pool)
+        repo = PooledStationRepository(tracked, clock=lambda: NOW)
+        assert repo.get_station("S1") is not None
+        repo.ping()
+        assert tracked.stats().borrowed == 0
+        assert_no_open_transaction(admin, app_name)
+    finally:
+        pool.close()
+
+
+def test_tracked_pool_timeout_and_transaction_error_do_not_leak(
+    schema, admin, app_name
+):
+    pool = make_pool(
+        pool_conninfo(schema), app_name, min_size=1, max_size=1, timeout=0.3
+    )
+    pool.open(wait=True)
+    tracked = TrackedPool(pool)
+    repo = PooledStationRepository(tracked)
+    holding = threading.Event()
+    leave = threading.Event()
+    errors = []
+
+    def hold():
+        try:
+            with tracked.connection() as conn:
+                conn.execute("SELECT 1")
+                holding.set()
+                assert leave.wait(5)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    try:
+        holder.start()
+        assert holding.wait(5)
+        # 唯一的連線被占用：借不到連線（PoolTimeout）→ 503 路徑；只算那一次借用
+        with pytest.raises(RepositoryUnavailableError):
+            repo.ping()
+        assert tracked.stats().borrowed == 1
+        leave.set()
+        holder.join(5)
+        assert not holder.is_alive() and errors == []
+        assert tracked.wait(5) == 0
+
+        # 交易內 SQL 錯誤：例外照原樣丟出，借用歸還，沒有未結束的 transaction
+        with pytest.raises(psycopg.errors.UndefinedTable):
+            repo._run(undefined_table)
+        assert tracked.stats().borrowed == 0
+        assert_no_open_transaction(admin, app_name)
+        repo.ping()
+    finally:
+        leave.set()
+        pool.close()
+
+
+def test_tracked_pool_close_then_real_close_releases_connections(
+    schema, admin, app_name
+):
+    pool = make_pool(pool_conninfo(schema), app_name, timeout=2)
+    pool.open(wait=True)
+    tracked = TrackedPool(pool)
+    repo = PooledStationRepository(tracked)
+    repo.ping()
+    assert wait_for(lambda: len(states(admin, app_name)) >= 1)
+    tracked.close()
+    assert tracked.wait(1) == 0
+    pool.close()  # 由持有真實連線池的一方（lifespan）關閉
+    assert wait_for(lambda: states(admin, app_name) == [])
+    with pytest.raises(RepositoryUnavailableError):
+        repo.ping()
+    assert tracked.stats().borrowed == 0

@@ -26,16 +26,15 @@
   舊連線會被換掉，不會讓第一個請求失敗）。代價是每次借用多一次本機往返。
 - open(wait=False)：在 lifespan 開啟，不等待第一條連線建立。資料庫離線時 app 照樣啟動，
   /health 回 200、/ready 回 503；資料庫恢復後連線池在背景重連，/ready 轉回 200。
-- lifespan 結束時 close()，連線全部關閉。
+- lifespan 等分派任務及借用都歸零後才關閉真實連線池。
 
 LINE 事件分派器（C2b-2a）：
 - create_app_with_pool() 建立一個全服務共用的 line_dispatch.BoundedDispatcher（執行緒 4、名額 16），
   存在 app.state.line_dispatcher，交給 webhook 處理不必在回 200 前完成的事件（回 200 不等它完成，
   但任務可能在回 200 之前就開始）。
-- lifespan 結束時先 shutdown 分派器（停止接受新任務、取消排隊中的任務、等執行中的任務最多 5 秒），
-  再關閉連線池；分派器 shutdown 失敗時仍會關閉連線池。shutdown 會阻塞，放到執行緒池執行。
-- 「shutdown 在 5 秒內返回」不等於「程序在 5 秒內結束」：執行中的任務不會被強制終止。
-  SIGTERM 實測與 systemd TimeoutStopSec 驗證是部署前的阻擋條件。
+- lifespan 先停止 LLM 准入與任務分派，再等待執行中的任務與連線借用。
+- 8 秒共用等待預算從停止准入前起算，同步 close 的耗時會消耗預算。SIGTERM 實測與
+  systemd TimeoutStopSec 驗證是部署前的阻擋條件。
 
 日誌（B1a）：create_production_app() 呼叫 configure_logging()。
 - 只把本專案的 logger（PROJECT_LOGGERS）設成 INFO；root logger 的等級不變（WARNING）。
@@ -55,9 +54,12 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
+import time
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import TYPE_CHECKING, Protocol
 
 from fastapi import FastAPI
 from psycopg_pool import ConnectionPool
@@ -80,7 +82,10 @@ from rate_limiter import (
     build_redis_client,
     read_redis_url,
 )
-from repository import PooledStationRepository
+from repository import PooledStationRepository, TrackedPool
+
+if TYPE_CHECKING:
+    from line_llm import LlmGate
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +163,84 @@ def build_pool(conninfo: str, **overrides) -> ConnectionPool:
     return ConnectionPool(conninfo, open=False, **settings)
 
 
+class _CloseableClient(Protocol):
+    def close(self) -> None: ...
+
+
+def _remaining_seconds(deadline: float) -> float:
+    return max(0.0, deadline - time.monotonic())
+
+
+def _close_llm_client(
+    client: _CloseableClient, deadline: float
+) -> tuple[bool, str | None]:
+    error_type = None
+
+    def close() -> None:
+        nonlocal error_type
+        try:
+            client.close()
+        except Exception as exc:  # noqa: BLE001 — SDK 例外可能含敏感資訊
+            error_type = type(exc).__name__
+
+    worker = threading.Thread(target=close, name="youbike-llm-close", daemon=True)
+    worker.start()
+    worker.join(_remaining_seconds(deadline))
+    if worker.is_alive():
+        return True, None
+    return False, error_type
+
+
+def _stop_app(
+    pool: ConnectionPool,
+    tracked: TrackedPool,
+    dispatcher: Dispatcher,
+    llm_gate: LlmGate | None,
+    llm_client: _CloseableClient | None,
+) -> None:
+    # 先計時。close 本身沒有硬上限，已用的時間仍須從後續等待預算扣除。
+    deadline = time.monotonic() + 8.0
+    jobs = borrowed = None
+    client_pending = False
+    client_error = None
+    try:
+        if llm_gate is not None:
+            llm_gate.close()
+        dispatcher.close()
+
+        if llm_gate is not None or llm_client is not None:
+            client_deadline = min(time.monotonic() + 2.0, deadline)
+            if llm_gate is not None:
+                llm_gate.wait_calls(min(1.0, _remaining_seconds(client_deadline)))
+            if llm_client is not None:
+                client_pending, client_error = _close_llm_client(
+                    llm_client, client_deadline
+                )
+
+        jobs = dispatcher.wait(_remaining_seconds(deadline))
+        if jobs == 0:
+            tracked.close()
+            borrowed = tracked.wait(1.0)
+        if jobs == borrowed == 0 and client_error is None:
+            pool.close()
+            if not client_pending:
+                return
+    except Exception as exc:  # noqa: BLE001 — 停止流程失敗一律走 6b
+        error_type = type(exc).__name__
+    else:
+        error_type = client_error
+
+    if borrowed is None:
+        borrowed = tracked.stats().borrowed
+    logger.warning(
+        "停止流程：分派任務=%s 借用=%s client關閉未完成=%d 例外類別=%s",
+        jobs,
+        borrowed,
+        client_pending,
+        error_type,
+    )
+
+
 def create_app_with_pool(
     pool: ConnectionPool,
     *,
@@ -166,14 +249,18 @@ def create_app_with_pool(
     user_hash_key: bytes | None = None,
     rate_limiter: RateLimiter | None = None,
     dispatcher: Dispatcher | None = None,
+    llm_gate: LlmGate | None = None,
+    llm_client: _CloseableClient | None = None,
 ) -> FastAPI:
     """以指定的連線池建立 app；lifespan 負責開啟與關閉連線池、關閉分派器。
 
     line_config、user_hash_key 或 rate_limiter 為 None 時 /line/webhook 一律 503（fail closed）。
     clock、dispatcher 只供測試注入；dispatcher 為 None 時建立 BoundedDispatcher（預設數值）。
+    llm_gate、llm_client 只供注入停止流程；預設不建立 LLM gate 或 client。
     """
     repo_kwargs = {} if clock is None else {"clock": clock}
-    repository = PooledStationRepository(pool, **repo_kwargs)
+    tracked = TrackedPool(pool)
+    repository = PooledStationRepository(tracked, **repo_kwargs)
     if dispatcher is None:
         dispatcher = BoundedDispatcher()
 
@@ -183,24 +270,22 @@ def create_app_with_pool(
         try:
             yield
         finally:
-            # 順序：先停分派器（背景任務還會用連線池），再關閉連線池；兩者都會阻塞，放到執行緒執行。
-            try:
-                await run_in_threadpool(dispatcher.shutdown)
-            finally:
-                await run_in_threadpool(pool.close)
+            await run_in_threadpool(
+                _stop_app, pool, tracked, dispatcher, llm_gate, llm_client
+            )
 
     app = create_app(repository, readiness_check=repository.ping, lifespan=lifespan)
     app.include_router(
         create_line_router(
             line_config,
             repository=repository,
-            event_store=PooledLineEventStore(pool),
+            event_store=PooledLineEventStore(tracked),
             user_hash_key=user_hash_key,
             rate_limiter=rate_limiter,
             dispatcher=dispatcher,
         )
     )
-    app.state.pool = pool
+    app.state.pool = tracked
     app.state.line_dispatcher = dispatcher
     return app
 

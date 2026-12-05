@@ -13,8 +13,12 @@ BoundedDispatcher：
 - 名額在四種情況都剛好釋放一次：正常完成、任務丟例外、submit 本身失敗、排隊中被取消（服務關閉）。
 - 任務漏出來的例外只記類型，不記訊息（可能含使用者輸入或連線字串）。
 - done callback（_on_done）只釋放名額、移除 Future、呼叫取消通知，不做 I/O。
-- shutdown()：停止接受新任務、取消排隊中的任務（各自呼叫 on_cancel）、等執行中的任務最多
-  shutdown_wait_s 秒；之後不再等待（執行中的任務不會被強制終止）。可重複呼叫。
+- close()：停止接受新任務、取消排隊中的任務（各自呼叫 on_cancel）；不等待。可重複呼叫。
+- wait(timeout)：等執行中的任務結束，最多 timeout 秒，回傳還沒結束的任務數；必須在 close()
+  之後呼叫，否則丟 RuntimeError（_closed 與 Futures 快照在同一次取得鎖時讀取）。
+  timeout 必填、有限（lifespan 用同一個 deadline 分配預算，C2b-2a Patch 2a）。
+- shutdown()＝close()＋wait(shutdown_wait_s)，超過時寫 WARNING；之後不再等待
+  （執行中的任務不會被強制終止）。可重複呼叫。
   注意：executor.shutdown(cancel_futures=True) 會在呼叫端的執行緒同步觸發 done callback，
   而 _on_done 要取得 self._lock；所以呼叫 executor.shutdown 時不能持有 self._lock（否則死鎖）。
 
@@ -31,6 +35,7 @@ InlineDispatcher：在呼叫端的執行緒直接執行（只供測試，讓結�
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -52,7 +57,22 @@ class Dispatcher(Protocol):
         """送出任務；名額不足或已關閉時回傳 False（任務不會執行）。"""
         ...
 
+    def close(self) -> None: ...
+
+    def wait(self, timeout: float) -> int: ...
+
     def shutdown(self) -> None: ...
+
+
+def _check_timeout(timeout: object) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout < 0
+    ):
+        raise ValueError("timeout 必須是有限的非負數")
+    return timeout
 
 
 class _SlotRelease:
@@ -149,19 +169,35 @@ class BoundedDispatcher:
                 self._futures.discard(future)
             release()
 
-    def shutdown(self) -> None:
-        """停止接受新任務、取消排隊中的任務，等執行中的任務最多 shutdown_wait_s 秒。可重複呼叫。"""
+    def close(self) -> None:
+        """停止接受新任務、取消排隊中的任務；不等待執行中的任務。可重複呼叫。"""
         with self._lock:
             self._closed = True
         # 不持有 self._lock：cancel_futures=True 會在這個執行緒同步呼叫 _on_done（見模組說明）
         self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def wait(self, timeout: float) -> int:
+        """等執行中的任務結束，最多 timeout 秒；回傳還沒結束的任務數。
+
+        必須在 close() 之後呼叫，否則丟 RuntimeError：快照之後若還能送出新任務，
+        回傳 0 也不代表沒有任務在執行。_closed 與快照在同一次取得鎖時讀取。
+        """
+        _check_timeout(timeout)
         with self._lock:
+            if not self._closed:
+                raise RuntimeError("wait() 必須在 close() 之後呼叫")
             running = list(self._futures)
-        _, not_done = wait_futures(running, timeout=self._shutdown_wait_s)
-        if not_done:
+        _, not_done = wait_futures(running, timeout=timeout)
+        return len(not_done)
+
+    def shutdown(self) -> None:
+        """close()＋wait(shutdown_wait_s)；超過時寫 WARNING。可重複呼叫。"""
+        self.close()
+        remaining = self.wait(self._shutdown_wait_s)
+        if remaining:
             logger.warning(
                 "LINE 分派：關閉時仍有 %d 個任務執行中（等待 %.0f 秒後不再等待）",
-                len(not_done),
+                remaining,
                 self._shutdown_wait_s,
             )
 
@@ -184,5 +220,18 @@ class InlineDispatcher:
             logger.warning("LINE 分派：任務未處理的例外（%s）", type(exc).__name__)
         return True
 
-    def shutdown(self) -> None:
+    def close(self) -> None:
         self.closed = True
+
+    def wait(self, timeout: float) -> int:
+        """任務在 submit() 內就已執行完，沒有需要等待的任務。
+
+        契約與 BoundedDispatcher 相同：必須在 close() 之後呼叫，否則丟 RuntimeError。
+        """
+        _check_timeout(timeout)
+        if not self.closed:
+            raise RuntimeError("wait() 必須在 close() 之後呼叫")
+        return 0
+
+    def shutdown(self) -> None:
+        self.close()

@@ -7,6 +7,8 @@
 - `InMemoryStationRepository`：Mock 實作，供 API 與 LLM 工具測試使用，不需要資料庫。
 - `PooledStationRepository`：正式環境使用；每次查詢向 psycopg_pool 連線池借一條連線，
   交給 `PostgresStationRepository` 查詢後歸還（API-2b）。
+- `TrackedPool`：包住真實連線池，記錄借用中的連線數；停止時先拒絕新的借用、等借用歸零，
+  才關閉真實連線池（C2b-2a Patch 2a）。
 
 「最新」的定義：
   每站先以主鍵 (station_id, slot_time) 倒序取出最新的一筆快照，再以該快照所屬
@@ -25,7 +27,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable
+import threading
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Protocol, runtime_checkable
@@ -388,6 +392,76 @@ class PostgresStationRepository:
                 results.append(replace(status, distance_m=distance))
         results.sort(key=lambda s: (s.distance_m, s.station_id))
         return results[:limit]
+
+
+@dataclass(frozen=True)
+class TrackedPoolStats:
+    """同一次取得鎖時讀到的狀態（一致的快照）。"""
+
+    closing: bool
+    borrowed: int
+
+
+class TrackedPool:
+    """包住真實連線池，記錄借用中的連線數（C2b-2a Patch 2a；補充方案 1.4）。
+
+    - 只提供 run_on_pool 用到的 connection()；不轉發其他屬性。真實連線池的 open／close
+      由 lifespan 直接呼叫，其他程式只拿得到這個包裝。
+    - 線性化點 ③：connection() 進入時「檢查 closing＋borrowed += 1」在同一次取得鎖時完成；
+      close() 也在同一把鎖內設定 closing。所以每次借用只會是兩種情況之一：在 close() 之前
+      已登記（wait() 看得到），或在之後才來（丟 PoolClosed，run_on_pool 轉成
+      RepositoryUnavailableError）。
+    - borrowed 涵蓋整個借用期間：等待連線、SQL、COMMIT／ROLLBACK、歸還連線；
+      真實 pool.connection() 的 context manager 完全退出後（包含例外）才減 1。
+    - 鎖內只做計數，不借連線、不做 I/O。
+    - wait() 只等借用歸零，timeout 必填、有限。
+    """
+
+    def __init__(self, pool) -> None:
+        self._pool = pool
+        self._lock = threading.Lock()
+        self._changed = threading.Condition(self._lock)
+        self._closing = False
+        self._borrowed = 0
+
+    @contextmanager
+    def connection(self) -> Iterator:
+        from psycopg_pool import PoolClosed
+
+        with self._lock:  # 線性化點 ③
+            if self._closing:
+                raise PoolClosed("連線池停止中，不接受新的借用")
+            self._borrowed += 1
+        try:
+            with self._pool.connection() as conn:
+                yield conn
+        finally:
+            with self._lock:
+                self._borrowed -= 1
+                if self._borrowed == 0:
+                    self._changed.notify_all()
+
+    def close(self) -> None:
+        """之後的借用一律拒絕。不關閉真實連線池。可重複呼叫。"""
+        with self._lock:
+            self._closing = True
+
+    def wait(self, timeout: float) -> int:
+        """等借用中的連線歸零，最多 timeout 秒；回傳還沒歸還的借用數。"""
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
+            raise ValueError("timeout 必須是有限的非負數")
+        with self._changed:
+            self._changed.wait_for(lambda: self._borrowed == 0, timeout)
+            return self._borrowed
+
+    def stats(self) -> TrackedPoolStats:
+        with self._lock:
+            return TrackedPoolStats(closing=self._closing, borrowed=self._borrowed)
 
 
 def run_on_pool(pool, action: Callable):

@@ -6,6 +6,7 @@
 
 import math
 import socket
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -475,14 +476,25 @@ def test_missing_database_url_fails_at_startup(environ):
         app_main.create_production_app(environ)
 
 
-def test_production_app_does_not_connect_until_lifespan():
+def test_production_app_does_not_connect_until_lifespan(monkeypatch):
+    attempted = threading.Event()
+    pool = app_main.build_pool("postgresql:///youbike")
+
+    def connect(cls, *args, **kwargs):
+        attempted.set()
+        raise psycopg.OperationalError("test connection")
+
+    monkeypatch.setattr(psycopg.Connection, "connect", classmethod(connect))
+    monkeypatch.setattr(app_main, "build_pool", lambda _conninfo: pool)
     app = app_main.create_production_app(
         {"YOUBIKE_DATABASE_URL": "postgresql:///youbike"}
     )
-    pool = app.state.pool
-    assert pool.closed  # 建立 app 時不開啟連線池、不連線
+    assert pool.closed
+    assert not attempted.is_set()
     assert (pool.min_size, pool.max_size, pool.timeout) == (1, 4, 5.0)
-    assert app_main.POOL_MAX_SIZE == 4
+    with TestClient(app):
+        assert attempted.wait(5)
+    assert pool.closed
 
 
 def test_lifespan_opens_without_waiting_and_closes_pool():
@@ -496,23 +508,30 @@ def test_lifespan_opens_without_waiting_and_closes_pool():
 
 
 class RecordingDispatcher:
-    """記錄 shutdown 的呼叫順序與執行緒；可指定 shutdown 丟例外。"""
+    """記錄 close／wait 的呼叫順序與執行緒；可指定 close 丟例外。"""
 
     def __init__(self, events, error=None):
         self.events = events
         self.error = error
         self.threads = []
+        self.closed = False
 
     def submit(self, task, on_cancel=None):
         return False
 
-    def shutdown(self):
-        import threading
-
+    def close(self):
         self.threads.append(threading.current_thread().name)
-        self.events.append("dispatcher.shutdown")
+        self.events.append("dispatcher.close")
         if self.error is not None:
             raise self.error
+        self.closed = True
+
+    def wait(self, timeout):
+        self.threads.append(threading.current_thread().name)
+        self.events.append("dispatcher.wait")
+        if not self.closed:
+            raise RuntimeError("wait() 必須在 close() 之後呼叫")
+        return 0
 
 
 class OrderedPool(FakePool):
@@ -531,20 +550,25 @@ def test_lifespan_shuts_down_dispatcher_before_closing_pool():
     pool = OrderedPool(events)
     with TestClient(app_main.create_app_with_pool(pool, dispatcher=dispatcher)):
         assert events == []
-    assert events == ["dispatcher.shutdown", "pool.close"]
-    # 阻塞的 shutdown 在執行緒池執行，不在事件迴圈的執行緒
-    assert dispatcher.threads and dispatcher.threads[0] != "MainThread"
+    assert events == ["dispatcher.close", "dispatcher.wait", "pool.close"]
+    # 阻塞的停止步驟在執行緒池執行。
+    assert dispatcher.threads == ["AnyIO worker thread"] * 2
 
 
-def test_pool_is_closed_even_if_dispatcher_shutdown_fails():
+def test_pool_stays_open_if_dispatcher_close_fails(caplog):
     events = []
     pool = OrderedPool(events)
     dispatcher = RecordingDispatcher(events, error=RuntimeError("boom"))
     app = app_main.create_app_with_pool(pool, dispatcher=dispatcher)
-    with pytest.raises(RuntimeError, match="boom"), TestClient(app):
+    with TestClient(app):
         pass
-    assert events == ["dispatcher.shutdown", "pool.close"]
-    assert pool.close_calls == 1
+    assert events == ["dispatcher.close"]
+    assert pool.close_calls == 0
+    warnings = [r for r in caplog.records if r.name == "app_main"]
+    assert len(warnings) == 1
+    assert warnings[0].levelname == "WARNING"
+    assert "RuntimeError" in warnings[0].getMessage()
+    assert "boom" not in warnings[0].getMessage()
 
 
 def test_default_dispatcher_is_shared_bounded_dispatcher():

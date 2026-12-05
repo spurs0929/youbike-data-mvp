@@ -4,9 +4,14 @@
 """
 
 import math
+import random
+import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import pytest
+from psycopg_pool import PoolClosed, PoolTimeout
 
 import repository as repo
 from repository import (
@@ -15,10 +20,14 @@ from repository import (
     MAX_RADIUS_M,
     MAX_RESULTS,
     InvalidQueryError,
+    PooledStationRepository,
     PostgresStationRepository,
+    RepositoryUnavailableError,
+    TrackedPool,
     bounding_box,
     escape_like,
     haversine_m,
+    run_on_pool,
 )
 
 NOW = datetime(2026, 11, 21, 8, 30, tzinfo=timezone.utc)
@@ -422,3 +431,453 @@ def test_normal_keywords_unaffected_by_nul_check(keyword, expected):
             for s in sorted(NORMALIZE_STATIONS, key=lambda s: s.station_name)
         ]
     assert found == expected
+
+
+# ---------------------------------------------------------------- TrackedPool（C2b-2a Patch 2a）
+#
+# 固定交錯用 Event 讓執行緒停在指定位置；所有等待都有 timeout（TP_T 秒），
+# 突變讓程式卡住時，測試會失敗而不是永久等待。
+
+TP_T = 5.0
+
+
+class FakeRealPool:
+    """模擬 psycopg_pool.ConnectionPool.connection()；可停在借連線中或歸還中，或在兩處丟例外。
+
+    pause_enter／pause_exit：停在「等待連線」或「COMMIT／歸還連線」，直到對應的 go 被設定。
+    """
+
+    def __init__(self, *, enter_error=None, exit_error=None):
+        self.enter_error = enter_error
+        self.exit_error = exit_error
+        self.pause_enter = False
+        self.pause_exit = False
+        self.entering = threading.Event()
+        self.exiting = threading.Event()
+        self.go_enter = threading.Event()
+        self.go_exit = threading.Event()
+        self.lock = threading.Lock()
+        self.entered = 0  # 真實 connection() 被呼叫的次數
+        self.active = 0  # 目前在真實 context manager 內的數量
+        self.close_calls = 0
+
+    @contextmanager
+    def connection(self):
+        with self.lock:
+            self.entered += 1
+            self.active += 1
+        try:
+            self.entering.set()
+            if self.pause_enter:
+                assert self.go_enter.wait(TP_T)
+            if self.enter_error is not None:
+                raise self.enter_error
+            try:
+                yield object()
+            finally:
+                self.exiting.set()
+                if self.pause_exit:
+                    assert self.go_exit.wait(TP_T)
+                if self.exit_error is not None:
+                    raise self.exit_error
+        finally:
+            with self.lock:
+                self.active -= 1
+
+    def close(self):
+        self.close_calls += 1
+
+
+class TpWorker(threading.Thread):
+    def __init__(self, fn):
+        super().__init__(daemon=True)
+        self.fn = fn
+        self.result = None
+        self.error = None
+
+    def run(self):
+        try:
+            self.result = self.fn()
+        except BaseException as exc:  # noqa: BLE001
+            self.error = exc
+
+    def finish(self, timeout=TP_T):
+        self.join(timeout)
+        assert not self.is_alive(), "執行緒沒有在期限內結束"
+        return self
+
+
+def borrowed(tracked):
+    return tracked.stats().borrowed
+
+
+def test_tracked_pool_borrows_through_real_pool_and_returns():
+    real = FakeRealPool()
+    tracked = TrackedPool(real)
+    seen = []
+    assert run_on_pool(tracked, lambda conn: seen.append(borrowed(tracked)) or 7) == 7
+    assert seen == [1]
+    assert (real.entered, real.active, borrowed(tracked)) == (1, 0, 0)
+
+
+def test_tracked_pool_exposes_no_pool_lifecycle_or_other_attributes():
+    """真實連線池的 open／close 等只由持有者（lifespan）呼叫；包裝不轉發任何其他屬性。"""
+    from psycopg_pool import ConnectionPool
+
+    real = ConnectionPool("dbname=unused", open=False)  # 不開啟、不連線
+    tracked = TrackedPool(real)
+    for name in ("open", "getconn", "putconn", "get_stats", "check", "closed", "name"):
+        assert hasattr(real, name), name
+        assert not hasattr(tracked, name), name
+    tracked.close()
+    assert real.closed  # 從未開啟；TrackedPool.close() 也沒有去動它
+
+
+def test_w1_borrow_after_close_is_rejected_without_touching_real_pool():
+    real = FakeRealPool()
+    tracked = TrackedPool(real)
+    tracked.close()
+    tracked.close()  # 可重複
+    with pytest.raises(PoolClosed), tracked.connection():
+        raise AssertionError("不應執行")
+    with pytest.raises(RepositoryUnavailableError):
+        run_on_pool(tracked, lambda conn: None)
+    with pytest.raises(RepositoryUnavailableError):
+        PooledStationRepository(tracked).ping()
+    assert (real.entered, borrowed(tracked), real.close_calls) == (0, 0, 0)
+    assert tracked.stats().closing
+
+
+def test_w2_borrow_in_progress_is_seen_by_wait_then_returns():
+    real = FakeRealPool()
+    tracked = TrackedPool(real)
+    inside = threading.Event()
+    leave = threading.Event()
+
+    def action(conn):
+        inside.set()
+        assert leave.wait(TP_T)
+        return "done"
+
+    worker = TpWorker(lambda: run_on_pool(tracked, action))
+    worker.start()
+    assert inside.wait(TP_T)
+    tracked.close()
+    assert tracked.wait(0.1) == 1  # close 之前開始的借用被 wait 看見
+    with pytest.raises(RepositoryUnavailableError):
+        run_on_pool(tracked, lambda conn: None)  # 之後的借用被拒絕
+    assert real.entered == 1
+    leave.set()
+    worker.finish()
+    assert worker.result == "done"
+    assert tracked.wait(TP_T) == 0
+    assert real.close_calls == 0  # TrackedPool 不關閉真實連線池
+
+
+def test_c1_borrow_counted_while_waiting_for_real_connection():
+    real = FakeRealPool()
+    real.pause_enter = True
+    tracked = TrackedPool(real)
+    worker = TpWorker(lambda: run_on_pool(tracked, lambda conn: "ok"))
+    worker.start()
+    assert real.entering.wait(TP_T)  # 還在等真實連線池給連線
+    assert borrowed(tracked) == 1
+    tracked.close()
+    assert tracked.wait(0.05) == 1
+    real.go_enter.set()
+    worker.finish()
+    assert worker.result == "ok"
+    assert tracked.wait(TP_T) == 0
+
+
+def test_c1_borrow_counted_until_real_context_manager_fully_exits():
+    """COMMIT／ROLLBACK／歸還連線（真實 context manager 的退出）期間仍算借用中。"""
+    real = FakeRealPool()
+    real.pause_exit = True
+    tracked = TrackedPool(real)
+    worker = TpWorker(lambda: run_on_pool(tracked, lambda conn: "ok"))
+    worker.start()
+    assert real.exiting.wait(TP_T)  # action 已結束，正在歸還
+    assert borrowed(tracked) == 1
+    tracked.close()
+    assert tracked.wait(0.05) == 1
+    real.go_exit.set()
+    worker.finish()
+    assert worker.result == "ok"
+    assert tracked.wait(TP_T) == 0
+    assert real.active == 0
+
+
+def test_c1_pool_timeout_does_not_leak_borrow():
+    tracked = TrackedPool(FakeRealPool(enter_error=PoolTimeout("timeout")))
+    with pytest.raises(RepositoryUnavailableError):
+        run_on_pool(tracked, lambda conn: None)
+    assert borrowed(tracked) == 0
+    assert tracked.wait(0) == 0
+
+
+def test_c1_transaction_exception_does_not_leak_borrow():
+    tracked = TrackedPool(FakeRealPool())
+
+    def action(conn):
+        raise ValueError("交易內失敗")
+
+    with pytest.raises(ValueError):
+        run_on_pool(tracked, action)
+    assert borrowed(tracked) == 0
+
+
+@pytest.mark.parametrize("body_error", [None, ValueError("交易內失敗")])
+def test_c1_exception_while_exiting_real_context_manager_does_not_leak_borrow(
+    body_error,
+):
+    tracked = TrackedPool(FakeRealPool(exit_error=RuntimeError("歸還失敗")))
+
+    def action(conn):
+        if body_error is not None:
+            raise body_error
+
+    with pytest.raises(RuntimeError, match="歸還失敗"):
+        run_on_pool(tracked, action)
+    assert borrowed(tracked) == 0
+
+
+def test_tracked_pool_count_supports_concurrent_borrows():
+    real = FakeRealPool()
+    tracked = TrackedPool(real)
+    inside = threading.Barrier(3, timeout=TP_T)
+    leave = threading.Event()
+
+    def action(conn):
+        inside.wait()
+        assert leave.wait(TP_T)
+
+    workers = [TpWorker(lambda: run_on_pool(tracked, action)) for _ in range(2)]
+    for w in workers:
+        w.start()
+    inside.wait()
+    assert borrowed(tracked) == 2
+    assert tracked.wait(0.05) == 2
+    leave.set()
+    for w in workers:
+        w.finish()
+        assert w.error is None
+    assert tracked.wait(TP_T) == 0
+
+
+@pytest.mark.parametrize("timeout", [None, -0.1, float("nan"), float("inf"), True, "1"])
+def test_tracked_pool_wait_requires_finite_non_negative_timeout(timeout):
+    with pytest.raises(ValueError):
+        TrackedPool(FakeRealPool()).wait(timeout)
+
+
+def test_tracked_pool_wait_wakes_when_borrow_returns():
+    tracked = TrackedPool(FakeRealPool())
+    inside = threading.Event()
+    leave = threading.Event()
+
+    def action(conn):
+        inside.set()
+        assert leave.wait(TP_T)
+
+    worker = TpWorker(lambda: run_on_pool(tracked, action))
+    worker.start()
+    assert inside.wait(TP_T)
+    threading.Timer(0.05, leave.set).start()
+    start = time.monotonic()
+    assert tracked.wait(TP_T) == 0
+    assert time.monotonic() - start < 2.0  # 被通知喚醒，不是等到 TP_T
+    worker.finish()
+
+
+@pytest.mark.parametrize("operation", ["borrow", "return", "close", "wait"])
+def test_tracked_pool_state_changes_wait_for_lock(operation):
+    """測試持有 TrackedPool 的鎖時，每個操作都必須等待（確定性偵測「沒有取鎖」）。"""
+    real = FakeRealPool()
+    tracked = TrackedPool(real)
+    inside = threading.Event()
+    leave = threading.Event()
+    returning = None
+    if operation == "return":
+
+        def hold(conn):
+            inside.set()
+            assert leave.wait(TP_T)
+
+        returning = TpWorker(lambda: run_on_pool(tracked, hold))
+        returning.start()
+        assert inside.wait(TP_T)
+
+    stepped = threading.Event()
+
+    def run():
+        if operation == "borrow":
+            with tracked.connection():
+                stepped.set()
+            return
+        if operation == "return":
+            leave.set()
+            returning.finish()
+        elif operation == "close":
+            tracked.close()
+        elif operation == "wait":
+            tracked.wait(0)
+        stepped.set()
+
+    tracked._lock.acquire()
+    try:
+        worker = TpWorker(run)
+        worker.start()
+        worker.join(0.2)
+        assert not stepped.is_set(), f"{operation} 沒有取得 TrackedPool 的鎖"
+    finally:
+        tracked._lock.release()
+    worker.finish()
+    assert worker.error is None
+    assert stepped.is_set()
+    assert borrowed(tracked) == 0
+
+
+def test_tracked_pool_operations_not_blocked_by_slow_real_pool():
+    """鎖內不借連線、不做 I/O：真實連線池卡住時，close／stats／wait 仍立即完成。"""
+    real = FakeRealPool()
+    real.pause_enter = True
+    tracked = TrackedPool(real)
+    worker = TpWorker(lambda: run_on_pool(tracked, lambda conn: None))
+    worker.start()
+    assert real.entering.wait(TP_T)
+
+    def others():
+        stats = tracked.stats()
+        remaining = tracked.wait(0)
+        tracked.close()
+        return stats.borrowed, remaining
+
+    side = TpWorker(others)
+    side.start()
+    side.finish(1.0)
+    assert side.error is None and side.result == (1, 1)
+    real.go_enter.set()
+    worker.finish()
+    assert tracked.wait(TP_T) == 0
+
+
+def test_tracked_pool_stress_close_while_borrowing():
+    """8 執行緒反覆借用，同時 close：close 返回後才開始的借用都被拒絕；
+    wait() 回 0 之後真實連線池不再被使用；計數不會負數、最後歸零。"""
+    rng = random.Random(20261205)
+    violations: list[str] = []
+    totals = {"ok": 0, "rejected": 0}
+    track = threading.Lock()
+    for _ in range(30):
+        real = FakeRealPool()
+        tracked = TrackedPool(real)
+        closed_done = threading.Event()
+
+        def worker_fn(seed, real=real, tracked=tracked, closed_done=closed_done):
+            local = random.Random(seed)
+            deadline = time.monotonic() + TP_T
+            while time.monotonic() < deadline:
+                started_after_close = closed_done.is_set()
+                try:
+                    with tracked.connection():
+                        if started_after_close:
+                            violations.append("close 之後仍取得借用")
+                        s = tracked.stats()
+                        if s.borrowed < 1:
+                            violations.append(f"借用數不一致：{s}")
+                        if local.random() < 0.5:
+                            time.sleep(0)
+                    with track:
+                        totals["ok"] += 1
+                except PoolClosed:
+                    with track:
+                        totals["rejected"] += 1
+                    return
+            violations.append("worker 沒有在期限內看到 close")
+
+        seeds = [rng.random() for _ in range(8)]
+        workers = [TpWorker(lambda s=seed: worker_fn(s)) for seed in seeds]
+        for w in workers:
+            w.start()
+        time.sleep(rng.uniform(0, 0.003))
+        tracked.close()
+        closed_done.set()
+        if tracked.wait(TP_T) != 0:
+            violations.append("wait 沒有回 0")
+        entered_at_zero = real.entered
+        for w in workers:
+            w.finish()
+            if w.error is not None:
+                violations.append(repr(w.error))
+        if real.entered != entered_at_zero:
+            violations.append("wait 回 0 之後真實連線池仍被使用")
+        if (borrowed(tracked), real.active) != (0, 0):
+            violations.append("計數沒有歸零")
+    assert violations == []
+    assert totals["ok"] > 0 and totals["rejected"] > 0
+
+
+class EntryGatedPool(FakeRealPool):
+    """在「呼叫真實 pool.connection()」之前停住：TrackedPool 已登記借用，但借用流程還沒進入真實
+    連線池（entered 仍是 0）。close() 記下當時真實連線池內的借用數。"""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.reached = threading.Event()
+        self.go_call = threading.Event()
+        self.active_at_close = None
+
+    def connection(self):
+        self.reached.set()
+        assert self.go_call.wait(TP_T)
+        return super().connection()
+
+    def close(self):
+        self.active_at_close = self.active
+        super().close()
+
+
+@pytest.mark.parametrize("outcome", ["completes", "fails"])
+def test_c1_close_after_registration_before_real_pool_drains_first(outcome):
+    """C-1 補強：借用已登記、尚未進入真實連線池時觸發 close。
+
+    已登記的借用要被 wait 看見，並照常完成（或失敗）後才歸零；close 之後的新借用被拒絕；
+    持有者（模擬 2-ii 的 lifespan：close → wait → 歸零才關閉真實 pool）在 drain 完成前不關閉真實 pool。
+    """
+    real = EntryGatedPool(
+        enter_error=PoolTimeout("timeout") if outcome == "fails" else None
+    )
+    tracked = TrackedPool(real)
+    worker = TpWorker(lambda: run_on_pool(tracked, lambda conn: "ok"))
+    worker.start()
+    assert real.reached.wait(TP_T)
+    assert (borrowed(tracked), real.entered) == (1, 0)  # 已登記、還沒進入真實 pool
+
+    tracked.close()  # 在已登記、未進入真實 pool 的位置觸發 close
+
+    def holder():
+        remaining = tracked.wait(TP_T)
+        if remaining == 0:
+            real.close()
+        return remaining
+
+    closer = TpWorker(holder)
+    closer.start()
+    with pytest.raises(RepositoryUnavailableError):
+        run_on_pool(tracked, lambda conn: None)  # close 之後的新借用被拒絕
+    assert tracked.wait(0.05) == 1  # 已登記的借用被看見
+    assert closer.is_alive() and real.close_calls == 0  # drain 完成前不關閉真實 pool
+    assert real.entered == 0
+
+    real.go_call.set()
+    worker.finish()
+    closer.finish()
+    if outcome == "completes":
+        assert worker.error is None and worker.result == "ok"
+    else:
+        assert isinstance(worker.error, RepositoryUnavailableError)
+    assert real.entered == 1  # 已登記的借用照常進入真實 pool（close 不會中途拒絕它）
+    assert closer.result == 0
+    assert (real.close_calls, real.active_at_close) == (1, 0)
+    assert (borrowed(tracked), real.active) == (0, 0)

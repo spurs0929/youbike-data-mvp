@@ -403,6 +403,153 @@ def test_submit_and_shutdown_stress():
         _stress_round(round_index)
 
 
+# ---------------------------------------------------------------- D1 close／wait（C2b-2a Patch 2a）
+
+
+def test_d1_close_rejects_new_tasks_and_cancels_queued_without_waiting(
+    dispatchers, caplog
+):
+    dispatcher = dispatchers(max_workers=1, max_in_flight=3, shutdown_wait_s=5.0)
+    gate = Gate()
+    cancelled = []
+    ran = []
+    assert dispatcher.submit(gate.task, on_cancel=lambda: cancelled.append("run"))
+    assert gate.started.wait(WAIT)
+    assert dispatcher.submit(
+        lambda: ran.append(1), on_cancel=lambda: cancelled.append("q1")
+    )
+    begin = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="line_dispatch"):
+        dispatcher.close()
+        dispatcher.close()  # 可重複
+    assert time.monotonic() - begin < 1.0  # 不等執行中的任務（shutdown_wait_s 是 5 秒）
+    assert caplog.text == ""  # close 本身不寫 WARNING
+    assert cancelled == ["q1"]
+    assert dispatcher.submit(lambda: ran.append(2)) is False
+    assert dispatcher.in_flight == 1  # 執行中的任務還在
+    gate.release()
+    assert dispatcher.wait(WAIT) == 0
+    assert ran == []
+    assert wait_until(lambda: dispatcher.in_flight == 0)
+    assert free_slots(dispatcher) == 3
+
+
+def test_d1_wait_returns_remaining_running_tasks(dispatchers):
+    dispatcher = dispatchers(max_workers=2, max_in_flight=2)
+    first, second = Gate(), Gate()
+    assert dispatcher.submit(first.task)
+    assert dispatcher.submit(second.task)
+    assert first.started.wait(WAIT) and second.started.wait(WAIT)
+    dispatcher.close()
+    begin = time.monotonic()
+    assert dispatcher.wait(0.1) == 2
+    assert dispatcher.wait(0) == 2  # timeout 0：不等待，只回報
+    assert time.monotonic() - begin < 1.0
+    first.release()
+    assert wait_until(lambda: dispatcher.wait(0) == 1)
+    second.release()
+    assert dispatcher.wait(WAIT) == 0
+
+
+def test_d1_wait_wakes_when_task_finishes(dispatchers):
+    dispatcher = dispatchers(max_workers=1, max_in_flight=1)
+    gate = Gate()
+    assert dispatcher.submit(gate.task)
+    assert gate.started.wait(WAIT)
+    dispatcher.close()
+    threading.Timer(0.05, gate.release).start()
+    begin = time.monotonic()
+    assert dispatcher.wait(WAIT) == 0
+    assert time.monotonic() - begin < 2.0  # 任務結束就返回，不是等到 WAIT
+
+
+def test_d1_wait_with_nothing_running_returns_zero_immediately(dispatchers):
+    dispatcher = dispatchers(max_workers=1, max_in_flight=1)
+    dispatcher.close()
+    begin = time.monotonic()
+    assert dispatcher.wait(WAIT) == 0
+    assert time.monotonic() - begin < 1.0
+
+
+@pytest.mark.parametrize("kind", ["bounded", "inline"])
+@pytest.mark.parametrize("timeout", [None, -0.1, float("nan"), float("inf"), True, "1"])
+def test_d1_wait_requires_finite_non_negative_timeout(dispatchers, kind, timeout):
+    dispatcher = dispatchers() if kind == "bounded" else InlineDispatcher()
+    dispatcher.close()
+    with pytest.raises(ValueError):
+        dispatcher.wait(timeout)
+
+
+def test_d1_shutdown_is_close_then_wait_with_shutdown_budget(dispatchers, monkeypatch):
+    dispatcher = dispatchers(max_workers=1, max_in_flight=1, shutdown_wait_s=0.3)
+    calls = []
+    real_close, real_wait = dispatcher.close, dispatcher.wait
+    monkeypatch.setattr(
+        dispatcher, "close", lambda: (calls.append("close"), real_close())[1]
+    )
+    monkeypatch.setattr(
+        dispatcher,
+        "wait",
+        lambda timeout: (calls.append(("wait", timeout)), real_wait(timeout))[1],
+    )
+    dispatcher.shutdown()
+    assert calls == ["close", ("wait", 0.3)]
+
+
+def test_d1_wait_before_close_raises_with_running_task(dispatchers):
+    """F-1：未 close 就 wait → RuntimeError，不等待、不改變狀態。"""
+    dispatcher = dispatchers(max_workers=1, max_in_flight=2)
+    gate = Gate()
+    assert dispatcher.submit(gate.task)
+    assert gate.started.wait(WAIT)
+    begin = time.monotonic()
+    for timeout in (0, WAIT):
+        with pytest.raises(RuntimeError):
+            dispatcher.wait(timeout)
+    assert time.monotonic() - begin < 1.0  # 直接丟例外，不等執行中的任務
+    assert dispatcher.in_flight == 1
+    assert not dispatcher._closed
+    gate.release()
+    assert wait_until(lambda: dispatcher.in_flight == 0)
+    assert dispatcher.submit(lambda: None)  # 仍可正常使用
+    dispatcher.close()
+    assert dispatcher.wait(WAIT) == 0
+
+
+@pytest.mark.parametrize("kind", ["bounded", "inline"])
+def test_d1_wait_before_close_raises_when_empty(dispatchers, kind):
+    """F-1：沒有任何任務時，未 close 就 wait 也丟 RuntimeError（不能靠空快照回 0）。"""
+    dispatcher = dispatchers() if kind == "bounded" else InlineDispatcher()
+    with pytest.raises(RuntimeError):
+        dispatcher.wait(0)
+    dispatcher.close()
+    assert dispatcher.wait(0) == 0
+
+
+def test_d1_inline_wait_before_close_raises_after_task():
+    dispatcher = InlineDispatcher()
+    ran = []
+    assert dispatcher.submit(lambda: ran.append(1))
+    with pytest.raises(RuntimeError):
+        dispatcher.wait(WAIT)
+    assert dispatcher.submit(lambda: ran.append(2))  # 狀態沒有改變
+    dispatcher.close()
+    assert dispatcher.wait(WAIT) == 0
+    assert ran == [1, 2]
+
+
+def test_d1_inline_dispatcher_close_and_wait():
+    dispatcher = InlineDispatcher()
+    ran = []
+    assert dispatcher.submit(lambda: ran.append(1))
+    dispatcher.close()
+    dispatcher.close()
+    assert dispatcher.submit(lambda: ran.append(2)) is False
+    assert dispatcher.wait(0) == 0
+    assert dispatcher.wait(WAIT) == 0
+    assert ran == [1]
+
+
 # ---------------------------------------------------------------- InlineDispatcher（測試用）
 
 
