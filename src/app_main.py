@@ -59,7 +59,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 from fastapi import FastAPI
 from psycopg_pool import ConnectionPool
@@ -67,7 +67,8 @@ from starlette.concurrency import run_in_threadpool
 
 from api import create_app
 from line_dispatch import BoundedDispatcher, Dispatcher
-from line_store import PooledLineEventStore
+from line_llm import LineLlm, LlmGate
+from line_store import PooledLineEventStore, load_quota_limits
 from line_webhook import (
     USER_HASH_KEY_ENV,
     LineConfig,
@@ -75,6 +76,7 @@ from line_webhook import (
     read_line_config,
     read_user_hash_key,
 )
+from llm_guard import new_canary, scan_sensitive
 from rate_limiter import (
     REDIS_URL_ENV,
     RateLimiter,
@@ -82,10 +84,7 @@ from rate_limiter import (
     build_redis_client,
     read_redis_url,
 )
-from repository import PooledStationRepository, TrackedPool
-
-if TYPE_CHECKING:
-    from line_llm import LlmGate
+from repository import PooledStationRepository, StationRepository, TrackedPool
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +100,7 @@ PROJECT_LOGGERS = (
     "app_main",
     "line_commands",
     "line_dispatch",
+    "line_llm",
     "line_store",
     "line_webhook",
     "rate_limiter",
@@ -251,12 +251,13 @@ def create_app_with_pool(
     dispatcher: Dispatcher | None = None,
     llm_gate: LlmGate | None = None,
     llm_client: _CloseableClient | None = None,
+    llm_factory: Callable[[StationRepository], LineLlm] | None = None,
 ) -> FastAPI:
     """以指定的連線池建立 app；lifespan 負責開啟與關閉連線池、關閉分派器。
 
     line_config、user_hash_key 或 rate_limiter 為 None 時 /line/webhook 一律 503（fail closed）。
     clock、dispatcher 只供測試注入；dispatcher 為 None 時建立 BoundedDispatcher（預設數值）。
-    llm_gate、llm_client 只供注入停止流程；預設不建立 LLM gate 或 client。
+    llm_factory 組裝 webhook 的 LLM；llm_gate、llm_client 交由 lifespan 停止。
     """
     repo_kwargs = {} if clock is None else {"clock": clock}
     tracked = TrackedPool(pool)
@@ -283,6 +284,7 @@ def create_app_with_pool(
             user_hash_key=user_hash_key,
             rate_limiter=rate_limiter,
             dispatcher=dispatcher,
+            llm=llm_factory(repository) if llm_factory is not None else None,
         )
     )
     app.state.pool = tracked
@@ -316,9 +318,48 @@ def create_production_app(environ: Mapping[str, str] | None = None) -> FastAPI:
         except ValueError:
             # 格式錯誤（例如不支援的 scheme）：不讓整個 API 起不來，只關閉 LINE webhook；不印出連線字串
             logger.warning("%s 格式錯誤，/line/webhook 將一律回 503", REDIS_URL_ENV)
+    pool = build_pool(database_url)
+    gate = client = llm_factory = None
+    quota = load_quota_limits(os.environ if environ is None else environ)
+    limits = quota.limits
+    if limits is None:
+        logger.warning("LLM disabled reason=%s", quota.reason)
+    elif line_config is None or user_hash_key is None or rate_limiter is None:
+        logger.warning("LLM disabled reason=line_unavailable")
+    else:
+        from llm_openai import create_openai_client
+
+        setup = create_openai_client()
+        client = setup.client
+        if client is None:
+            logger.warning("LLM disabled reason=%s", setup.reason)
+        else:
+            try:
+                canary = new_canary()
+                secrets = (
+                    *client.secret_values,
+                    line_config.channel_secret,
+                    line_config.channel_access_token,
+                    user_hash_key.hex(),
+                )
+                scan_sensitive("", canary=canary, secret_values=secrets)
+            except Exception:  # noqa: BLE001 — 組裝失敗時保留固定查詢
+                logger.warning("LLM disabled reason=guard_setup")
+            else:
+                gate = LlmGate()
+
+                def llm_factory(repository: StationRepository) -> LineLlm:
+                    from llm_agent import LlmAgent
+
+                    agent = LlmAgent(client, repository, canary, secrets)
+                    return LineLlm(agent, gate, limits)
+
     return create_app_with_pool(
-        build_pool(database_url),
+        pool,
         line_config=line_config,
         user_hash_key=user_hash_key,
         rate_limiter=rate_limiter,
+        llm_gate=gate,
+        llm_client=client,
+        llm_factory=llm_factory,
     )

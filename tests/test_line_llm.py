@@ -18,13 +18,14 @@ from line_llm import (
     RELEASE_PENDING,
     RELEASED,
     AdmitRejection,
+    ConversationMemory,
     LlmGate,
     LlmShuttingDown,
     Permit,
     PermitStateError,
     _GatedModelClient,
 )
-from llm_agent import OUTCOME_MODEL_ERROR, LlmAgent, ModelResponse
+from llm_agent import OUTCOME_MODEL_ERROR, LlmAgent, Memory, ModelResponse, Turn
 from repository import InMemoryStationRepository
 
 T = 5.0  # 固定交錯中任何一次等待的上限
@@ -42,6 +43,28 @@ def text_response(value="市政府站目前有 5 輛車。"):
     return ModelResponse(
         ({"type": "message", "content": [{"type": "output_text", "text": value}]},)
     )
+
+
+def test_conversation_memory_expiry_and_oldest_write_eviction():
+    now = [0.0]
+    cache = ConversationMemory(lambda: now[0])
+    older = Memory((Turn("第一站", "第一則回覆"),))
+    newer = Memory((Turn("第二站", "第二則回覆"),))
+    cache.put("oldest", older)
+    for index in range(499):
+        cache.put(str(index), newer)
+    assert cache.get("oldest") == older
+    assert cache.get("499") is None
+
+    now[0] = 599.0
+    cache.put("499", newer)
+    assert cache.get("oldest") is None
+    assert cache.get("0") == newer
+    now[0] = 600.0
+    assert cache.get("0") is None
+    assert cache.get("499") == newer
+    now[0] = 1199.0
+    assert cache.get("499") is None
 
 
 def check_invariants(gate: LlmGate):

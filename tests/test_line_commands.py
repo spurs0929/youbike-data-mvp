@@ -18,6 +18,7 @@ from line_commands import (
     NEARBY_RADIUS_M,
     TOO_LONG_TEXT,
     LineCommandHandler,
+    TextQueryKind,
     display_name,
     format_station,
     format_status_line,
@@ -77,6 +78,25 @@ class SpyRepository:
 def handler(stations=(), repository=None):
     repo = repository or InMemoryStationRepository(stations)
     return LineCommandHandler(repo, clock=lambda: NOW)
+
+
+@pytest.mark.parametrize(
+    ("text", "stations", "kind"),
+    [
+        ("說明", (), TextQueryKind.HELP),
+        ("站" * 51, (), TextQueryKind.INVALID),
+        ("\0", (), TextQueryKind.INVALID),
+        ("101", (), TextQueryKind.ID_NOT_FOUND),
+        ("101", (station("42", "101廣場"),), TextQueryKind.FOUND),
+        ("台大", (), TextQueryKind.NAME_NOT_FOUND),
+        ("台大", (station("42", "臺大"),), TextQueryKind.FOUND),
+    ],
+)
+def test_structured_query_classification(text, stations, kind):
+    command = handler(stations)
+    result = command.query_text(text)
+    assert result.kind is kind
+    assert result.text == command.reply_for_text(text)
 
 
 # ================================================================ 說明與輸入限制

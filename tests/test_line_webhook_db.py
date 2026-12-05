@@ -18,15 +18,19 @@ import os
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from test_line_webhook import (
     CONFIG,
+    NOW,
     USER_HASH_KEY,
     SpyReply,
+    WebhookModel,
     make_client,
+    make_line_llm,
     outcomes,
     payload,
     post,
@@ -36,7 +40,7 @@ from test_line_webhook import (
 import app_main
 from line_dispatch import BoundedDispatcher, InlineDispatcher
 from line_llm import LlmGate
-from line_store import PooledLineEventStore
+from line_store import PooledLineEventStore, taipei_date
 from rate_limiter import InMemoryRateLimiter
 
 try:
@@ -137,6 +141,56 @@ def test_normal_event_is_done(schema):
         )
         response = post(client, payload(text_event("說明", event_id=event_id)))
         assert response.status_code == 200
+        assert len(spy.calls) == 1
+        assert status_of(schema, event_id) == "done"
+    finally:
+        pool.close()
+
+
+def test_llm_quota_commits_before_model_and_replay_does_not_charge(schema):
+    entered = threading.Event()
+    release = threading.Event()
+    event_id = ids("LLM", 1)[0]
+    day = taipei_date(NOW)
+
+    def usage():
+        with psycopg.connect(DB_URL) as conn:
+            conn.execute(f'SET search_path TO "{schema}"')
+            return (
+                conn.execute(
+                    "SELECT llm_calls FROM line_global_daily_usage WHERE usage_date = %s",
+                    (day,),
+                ).fetchone(),
+                conn.execute(
+                    "SELECT llm_calls FROM line_user_daily_usage WHERE usage_date = %s",
+                    (day,),
+                ).fetchone(),
+            )
+
+    def before_answer():
+        entered.set()
+        assert release.wait(5)
+
+    pool = make_pool(schema)
+    try:
+        model = WebhookModel(before_answer=before_answer)
+        spy = SpyReply()
+        client = make_client(
+            reply=spy, store=PooledLineEventStore(pool), llm=make_line_llm(model)
+        )
+        event = text_event("測試查無站名", event_id=event_id)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(post, client, payload(event))
+            try:
+                assert entered.wait(5)
+                assert usage() == ((1,), (1,))
+                replay = {**event, "deliveryContext": {"isRedelivery": True}}
+                assert post(client, payload(replay)).status_code == 200
+                assert usage() == ((1,), (1,))
+                assert len(model.calls) == 1
+            finally:
+                release.set()
+            assert first.result(timeout=5).status_code == 200
         assert len(spy.calls) == 1
         assert status_of(schema, event_id) == "done"
     finally:

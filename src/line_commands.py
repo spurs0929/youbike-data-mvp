@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 
 from repository import InvalidQueryError, StationRepository, StationStatus
 
@@ -92,6 +94,20 @@ UNAVAILABLE_TEXT = "查詢服務暫時無法使用，請稍後再試。"
 ERROR_TEXT = "查詢時發生錯誤，請稍後再試。"
 
 Clock = Callable[[], datetime]
+
+
+class TextQueryKind(Enum):
+    HELP = "help"
+    INVALID = "invalid"
+    FOUND = "found"
+    ID_NOT_FOUND = "id_not_found"
+    NAME_NOT_FOUND = "name_not_found"
+
+
+@dataclass(frozen=True, slots=True)
+class TextQueryResult:
+    kind: TextQueryKind
+    text: str
 
 
 def _now_utc() -> datetime:
@@ -164,13 +180,16 @@ class LineCommandHandler:
         self._clock = clock or _now_utc
 
     def reply_for_text(self, text: str) -> str:
+        return self.query_text(text).text
+
+    def query_text(self, text: str) -> TextQueryResult:
         query = (text or "").strip()
         if not query or query.casefold() in HELP_WORDS:
-            return HELP_TEXT
+            return TextQueryResult(TextQueryKind.HELP, HELP_TEXT)
         # 先去行政區尾綴再檢查長度：複製來的「站名（行政區）」可能剛好超過 50 字
         query = strip_district_suffix(query)
         if len(query) > MAX_QUERY_LENGTH:
-            return TOO_LONG_TEXT
+            return TextQueryResult(TextQueryKind.INVALID, TOO_LONG_TEXT)
         now = self._clock()
         if STATION_ID_PATTERN.fullmatch(query):
             return self._lookup_station_id(query, now)
@@ -189,16 +208,16 @@ class LineCommandHandler:
         header = f"附近 {round(NEARBY_RADIUS_M)} 公尺內的站點（由近到遠）："
         return format_station_list(header, found, now)
 
-    def _lookup_station_id(self, station_id: str, now: datetime) -> str:
+    def _lookup_station_id(self, station_id: str, now: datetime) -> TextQueryResult:
         status = self._repository.get_station(station_id)
         if status is None:
             # 站號查無時再當作站名關鍵字找一次（站名可能含數字，例如「101」）
             return self._search(station_id, now, not_found=f"查無站號 {station_id}。")
-        return format_station(status, now)
+        return TextQueryResult(TextQueryKind.FOUND, format_station(status, now))
 
     def _search(
         self, keyword: str, now: datetime, *, not_found: str | None = None
-    ) -> str:
+    ) -> TextQueryResult:
         try:
             found = self._repository.search_by_name(keyword, limit=MAX_REPLY_STATIONS)
             variant = keyword.translate(TAI_SWAP)
@@ -208,12 +227,19 @@ class LineCommandHandler:
                     variant, limit=MAX_REPLY_STATIONS
                 )
         except InvalidQueryError:
-            return HELP_TEXT
+            return TextQueryResult(TextQueryKind.INVALID, HELP_TEXT)
         if not found:
-            return (
-                not_found or f"找不到符合「{keyword}」的站點。"
-            ) + "\n輸入「說明」查看用法。"
+            # 過長的純數字仍照原本方式搜尋站名，查無時不進 AI 查詢。
+            kind = (
+                TextQueryKind.ID_NOT_FOUND
+                if not_found or (keyword.isascii() and keyword.isdecimal())
+                else TextQueryKind.NAME_NOT_FOUND
+            )
+            text = not_found or f"找不到符合「{keyword}」的站點。"
+            return TextQueryResult(kind, text + "\n輸入「說明」查看用法。")
         header = f"符合「{keyword}」的站點："
         if len(found) == MAX_REPLY_STATIONS:
             header = f"符合「{keyword}」的站點（只顯示前 {MAX_REPLY_STATIONS} 個，可輸入更完整的站名）："
-        return format_station_list(header, found, now)
+        return TextQueryResult(
+            TextQueryKind.FOUND, format_station_list(header, found, now)
+        )

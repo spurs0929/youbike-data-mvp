@@ -1600,6 +1600,20 @@ YOUBIKE_TEST_REDIS_URL="$API" YOUBIKE_TEST_REDIS_ADMIN_URL="$ADMIN" \
 
 - 預期 `28 passed`。暫存目錄（clone、venv）在結束時自動刪除；不動 `/opt/youbike-api`。
 - 密碼以環境變數傳給 pytest（`--preserve-environment`），不出現在命令列。
+
+### LINE AI 查詢設定
+
+在 `/etc/youbike/api.env`（`root:root`、權限 `600`）設定
+`LLM_DAILY_GLOBAL_LIMIT=30`、`LLM_DAILY_USER_LIMIT=5`，額度以臺北日期計算。
+透過遮蔽輸入寫入大寫的 `OPENAI_API_KEY`。額度或金鑰設定缺漏或無效時，
+服務停用 AI 查詢，仍可使用一般站點查詢。
+
+停用會收集區域變數的工具，包括 Sentry locals、rich `show_locals`、
+stackprinter、cgitb 與 pdb post-mortem。
+
+停止時先關閉 LLM 與背景分派器的准入，再等待正在執行的模型呼叫並啟動 client 關閉。
+這些步驟與分派器共用 8 秒預算。正常情況下，分派器清空後才停止連線池借用，
+並等待現有借用歸還。部署前需在 VM 實測 SIGTERM 與 `TimeoutStopSec`。
 - `--noconftest`：B1a 起的 `tests/conftest.py` 會 import `app_main`（需要 FastAPI 等完整套件）；這個測試只需要 `redis`、`pytest`，不載入 conftest。
 - 這個測試不執行 `FLUSHDB`、`FLUSHALL`；破壞性指令一律以 `ACL DRYRUN` 檢查。
 

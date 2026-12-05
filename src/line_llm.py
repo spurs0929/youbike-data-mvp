@@ -41,15 +41,47 @@ LlmShuttingDown 與 PermitStateError 由 llm_agent 當成模型呼叫失敗（mo
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from llm_agent import ModelClient, ModelResponse
+from line_store import (
+    QUOTA_GLOBAL,
+    QUOTA_USER,
+    LineEventStore,
+    QuotaLimits,
+    taipei_date,
+)
+
+if TYPE_CHECKING:
+    from llm_agent import LlmAgent, Memory, ModelClient, ModelResponse
+
+logger = logging.getLogger(__name__)
+START_DEADLINE_S = 20.0
+MEMORY_TTL_S = 600.0
+MEMORY_MAX_USERS = 500
+BUSY_TEXT = "目前查詢較忙碌，請稍後再試。"
+QUOTA_TEXT = "今日 AI 查詢額度已用完，仍可使用站名或站號查詢。"
+FAILED_TEXT = "AI 查詢暫時無法使用，請改用站名或站號查詢。"
+LLM_OUTCOMES = frozenset(
+    {
+        "llm_answered",
+        "llm_fallback",
+        "llm_failed",
+        "llm_busy",
+        "llm_quota_global",
+        "llm_quota_user",
+        "llm_quota_unavailable",
+        "llm_shutdown",
+    }
+)
 
 DEFAULT_GLOBAL_LIMIT = 2  # 6.0a 核准：每個程序同時最多 2 個 LLM 任務
 DEFAULT_USER_LIMIT = 1  # 6.0a 核准：每位使用者同時最多 1 個 LLM 任務
@@ -247,3 +279,127 @@ class _GatedModelClient:
                 max_output_tokens=max_output_tokens,
                 timeout=timeout,
             )
+
+
+class ConversationMemory:
+    def __init__(self, monotonic: Callable[[], float]) -> None:
+        self._monotonic = monotonic
+        self._lock = threading.Lock()
+        self._items: OrderedDict[str, tuple[Memory, float]] = OrderedDict()
+
+    def _expire(self, now: float) -> None:
+        while self._items:
+            _, expires_at = next(iter(self._items.values()))
+            if expires_at > now:
+                break
+            self._items.popitem(last=False)
+
+    def get(self, user_hash: str) -> Memory | None:
+        with self._lock:
+            self._expire(self._monotonic())
+            item = self._items.get(user_hash)
+            return item[0] if item is not None else None
+
+    def put(self, user_hash: str, memory: Memory) -> None:
+        with self._lock:
+            now = self._monotonic()
+            self._expire(now)
+            self._items[user_hash] = (memory, now + MEMORY_TTL_S)
+            self._items.move_to_end(user_hash)
+            if len(self._items) > MEMORY_MAX_USERS:
+                self._items.popitem(last=False)
+
+
+class LineLlm:
+    def __init__(
+        self,
+        agent: LlmAgent,
+        gate: LlmGate,
+        limits: QuotaLimits,
+    ) -> None:
+        self._agent = agent
+        self._gate = gate
+        self._limits = limits
+        self._memory = ConversationMemory(agent.monotonic)
+
+    def respond(
+        self,
+        *,
+        text: str,
+        original_reply: str,
+        user_hash: str,
+        received_at: float,
+        clock: Callable[[], datetime],
+        event_store: LineEventStore,
+        send: Callable[[str, str, str], bool],
+    ) -> None:
+        from llm_agent import (
+            OUTCOME_ANSWERED,
+            OUTCOME_MODEL_ERROR,
+            OUTCOME_TIME_BUDGET,
+            OUTCOME_TOKEN_BUDGET,
+            LlmAgent,
+        )
+
+        permit = self._gate.try_admit(user_hash)
+        if permit is AdmitRejection.BUSY:
+            send(BUSY_TEXT, "llm_busy", "none")
+            return
+        if permit is AdmitRejection.SHUTTING_DOWN:
+            send(original_reply, "llm_shutdown", "none")
+            return
+        try:
+            try:
+                decision = event_store.consume_quota(
+                    taipei_date(clock()),
+                    user_hash,
+                    self._limits.global_limit,
+                    self._limits.user_limit,
+                )
+            except Exception:  # noqa: BLE001 — 拿不到明確扣除結果就不呼叫模型
+                send(original_reply, "llm_quota_unavailable", "none")
+                return
+            if decision.status == QUOTA_GLOBAL:
+                send(QUOTA_TEXT, "llm_quota_global", "none")
+                return
+            if decision.status == QUOTA_USER:
+                send(QUOTA_TEXT, "llm_quota_user", "none")
+                return
+            if not decision.allowed:
+                send(original_reply, "llm_quota_unavailable", "none")
+                return
+            if self._agent.monotonic() - received_at > START_DEADLINE_S:
+                send(FAILED_TEXT, "llm_failed", "taken")
+                return
+            agent = LlmAgent(
+                _GatedModelClient(self._agent.client, permit),
+                self._agent.repository,
+                self._agent.canary,
+                (*self._agent.secret_values, user_hash),
+                self._agent.monotonic,
+            )
+            result = agent.respond(text, self._memory.get(user_hash))
+            logger.info(
+                "LINE LLM result=%s model_calls=%d tool_requests=%d tool_executions=%d "
+                "input_tokens=%d output_tokens=%d error_type=%s",
+                result.outcome,
+                result.model_calls,
+                result.tool_requests,
+                result.tool_executions,
+                result.input_tokens,
+                result.output_tokens,
+                result.error_type or "-",
+            )
+            if result.outcome == OUTCOME_ANSWERED:
+                if send(result.text, "llm_answered", "taken"):
+                    self._memory.put(user_hash, result.memory)
+            elif result.outcome in (
+                OUTCOME_MODEL_ERROR,
+                OUTCOME_TIME_BUDGET,
+                OUTCOME_TOKEN_BUDGET,
+            ):
+                send(FAILED_TEXT, "llm_failed", "taken")
+            else:
+                send(result.text, "llm_fallback", "taken")
+        finally:
+            permit.release()

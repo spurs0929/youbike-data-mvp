@@ -7,7 +7,7 @@ Webhook 事件冪等與狀態（LINE-2b）、背景處理（C2b-2a，回 200 不
 - 本模組負責路由、安全邊界與錯誤處理；訊息內容轉成查詢與回覆文字在 line_commands.py。
 - 事件冪等與狀態存 PostgreSQL（line_store.py、migration 002）。
 - 每位使用者限流（rate_limiter.py，LINE-2c）：只計訊息事件；冪等之後、查詢之前檢查，LINE 重送不會重複計數。
-- 額度、follow 歡迎訊息與 LLM 在後續階段加入。
+- 合法站名查無時可分流到 LLM，由 line_llm.py 控制准入、額度及對話記憶。
 
 兩個階段（C2b-2a）：LINE 要求 2 秒內回 200，reply token 要在收到後 1 分鐘內使用。
 - 回 200 前（同步，整批在一個 run_in_threadpool 工作中）：簽章驗證、事件解析、第 1～3 步的冪等寫入，
@@ -119,6 +119,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -144,8 +145,10 @@ from line_commands import (
     UNSUPPORTED_TEXT,
     Clock,
     LineCommandHandler,
+    TextQueryKind,
 )
 from line_dispatch import Dispatcher
+from line_llm import LLM_OUTCOMES, START_DEADLINE_S, LineLlm
 from line_store import (
     MAX_EVENT_ID_LENGTH,
     MAX_EVENT_TYPE_LENGTH,
@@ -153,6 +156,7 @@ from line_store import (
     STATUS_FAILED,
     LineEventStore,
 )
+from llm_guard import MAX_INPUT_CHARS
 from rate_limiter import RateLimitDecision, RateLimiter, RateLimiterUnavailableError
 from repository import RepositoryUnavailableError, StationRepository
 
@@ -311,22 +315,30 @@ def truncate_reply(text: str) -> str:
 
 def compose_reply(event, handler: LineCommandHandler) -> tuple[str | None, str]:
     """依事件類型產生（回覆文字, outcome）；不需要回覆時文字為 None。會查詢資料庫（同步）。"""
+    text, outcome, _ = _compose_reply(event, handler)
+    return text, outcome
+
+
+def _compose_reply(
+    event, handler: LineCommandHandler
+) -> tuple[str | None, str, TextQueryKind | None]:
     if not isinstance(event, MessageEvent) or not event.reply_token:
-        return None, OUTCOME_IGNORED
+        return None, OUTCOME_IGNORED, None
     message = event.message
     try:
         if isinstance(message, TextMessageContent):
-            return handler.reply_for_text(message.text), OUTCOME_ANSWERED
+            query = handler.query_text(message.text)
+            return query.text, OUTCOME_ANSWERED, query.kind
         if isinstance(message, LocationMessageContent):
             text = handler.reply_for_location(message.latitude, message.longitude)
-            return text, OUTCOME_ANSWERED
+            return text, OUTCOME_ANSWERED, None
     except RepositoryUnavailableError:
         logger.warning("LINE webhook：資料庫暫時無法使用")
-        return UNAVAILABLE_TEXT, OUTCOME_QUERY_UNAVAILABLE
+        return UNAVAILABLE_TEXT, OUTCOME_QUERY_UNAVAILABLE, None
     except Exception as exc:  # noqa: BLE001 — 查詢錯誤只回固定訊息，細節不給使用者
         logger.error("LINE webhook：查詢失敗（%s）", type(exc).__name__)
-        return ERROR_TEXT, OUTCOME_QUERY_ERROR
-    return UNSUPPORTED_TEXT, OUTCOME_UNSUPPORTED
+        return ERROR_TEXT, OUTCOME_QUERY_ERROR, None
+    return UNSUPPORTED_TEXT, OUTCOME_UNSUPPORTED, None
 
 
 def _error(status_code: int, detail: str) -> JSONResponse:
@@ -365,6 +377,7 @@ OUTCOME_DEADLINE_EXPIRED = "deadline_expired"  # 背景開始時已超過期限�
 OUTCOME_REPLY_EXPIRED = "reply_expired"  # 回覆前已超過期限，不呼叫 Reply API
 OUTCOMES = frozenset(
     {
+        *LLM_OUTCOMES,
         OUTCOME_DISPATCH_FULL,
         OUTCOME_DISPATCH_FULL_UNRECORDED,
         OUTCOME_DISPATCH_CANCELLED,
@@ -435,11 +448,13 @@ class _BatchState:
 class _EventLog:
     """一個事件的處理結果；依此寫一行 outcome（見 _accept_batch、_run_event）。"""
 
-    __slots__ = ("outcome", "reply")
+    __slots__ = ("outcome", "quota", "reply", "skip")
 
     def __init__(self) -> None:
         self.outcome = OUTCOME_INTERNAL_ERROR  # 沒有走到任何已知路徑就是非預期例外
         self.reply = REPLY_NONE
+        self.quota = "none"
+        self.skip = "-"
 
 
 def create_line_router(
@@ -450,6 +465,7 @@ def create_line_router(
     user_hash_key: bytes | None,
     rate_limiter: RateLimiter | None,
     dispatcher: Dispatcher,
+    llm: LineLlm | None = None,
     reply_func: ReplyFunc | None = None,
     clock: Clock | None = None,
     monotonic: Callable[[], float] = time.monotonic,
@@ -467,6 +483,7 @@ def create_line_router(
     """
     router = APIRouter()
     handler = LineCommandHandler(repository, clock=clock)
+    quota_clock = clock or (lambda: datetime.now(timezone.utc))
     parser = WebhookParser(config.channel_secret) if config is not None else None
     user_log_key = (
         derive_user_log_key(config.channel_secret) if config is not None else b""
@@ -562,13 +579,15 @@ def create_line_router(
         )
         logger.log(
             level,
-            "LINE event outcome=%s reply=%s type=%s event=%s user=%s",
+            "LINE event outcome=%s reply=%s type=%s event=%s user=%s quota=%s llm_skip=%s",
             result.outcome,
             result.reply,
             event_type_of(event),
             # 超過長度上限的 id 不寫進日誌（可能是異常內容）；webhookEventId 是 LINE 產生的 ULID，不含個資
             event_id if event_id and len(event_id) <= MAX_EVENT_ID_LENGTH else "-",
             user_log_id(getattr(source, "user_id", None), user_log_key),
+            result.quota,
+            result.skip,
         )
 
     # ------------------------------------------------------------ 回 200 前（同步）
@@ -709,10 +728,47 @@ def create_line_router(
                 if limited_text is not None and event.reply_token:
                     _send(result, event.reply_token, limited_text, received_at)
                 return
-            text, outcome = compose_reply(event, handler)
+            text, outcome, kind = _compose_reply(event, handler)
             # 走到這裡查詢已經結束；之後不論回覆成功、失敗或逾期都算 done
             status = STATUS_DONE
             result.outcome = outcome
+            if llm is not None and kind is TextQueryKind.NAME_NOT_FOUND:
+                source = event.source
+                raw_text = event.message.text
+                if getattr(source, "type", None) != "user":
+                    result.skip = "source"
+                elif not hashed:
+                    result.skip = "user"
+                elif len(raw_text) > MAX_INPUT_CHARS:
+                    result.skip = "length"
+                elif monotonic() - received_at > START_DEADLINE_S:
+                    result.skip = "deadline"
+                else:
+                    status = STATUS_FAILED
+
+                    def send(reply: str, llm_outcome: str, quota: str) -> bool:
+                        nonlocal status
+                        status = STATUS_DONE
+                        result.outcome = llm_outcome
+                        result.quota = quota
+                        _send(
+                            result,
+                            event.reply_token,
+                            truncate_reply(reply),
+                            received_at,
+                        )
+                        return result.reply == REPLY_SENT
+
+                    llm.respond(
+                        text=raw_text,
+                        original_reply=text,
+                        user_hash=hashed,
+                        received_at=received_at,
+                        clock=quota_clock,
+                        event_store=event_store,
+                        send=send,
+                    )
+                    return
             if text is not None:
                 _send(result, event.reply_token, truncate_reply(text), received_at)
         finally:

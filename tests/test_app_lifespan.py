@@ -14,15 +14,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.request import urlopen
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from test_api import FakePool, OrderedPool, RecordingDispatcher, unused_tcp_port
 from test_line_webhook import CONFIG, USER_HASH_KEY, payload, sign, text_event
 
 import app_main
+import llm_openai
 from line_dispatch import BoundedDispatcher
 from line_llm import AdmitRejection, LlmGate, _GatedModelClient
-from llm_openai import OpenAiCallError
+from llm_openai import OpenAiCallError, _create_openai_client
 from repository import TrackedPool
 
 WAIT = 5
@@ -217,7 +219,7 @@ def test_missing_llm_dependencies_in_production_close_pool(monkeypatch):
     pool = FakePool()
 
     def unexpected(*args, **kwargs):
-        pytest.fail("正式組裝不建立 LLM 元件，也不啟動 client close 執行緒")
+        pytest.fail("LLM 設定缺失時不啟動 client close 執行緒")
 
     monkeypatch.setattr(app_main, "build_pool", lambda url: pool)
     monkeypatch.setattr(app_main, "_close_llm_client", unexpected)
@@ -232,6 +234,69 @@ def test_missing_llm_dependencies_in_production_close_pool(monkeypatch):
         app_main.create_production_app({"YOUBIKE_DATABASE_URL": "postgresql:///unused"})
     ):
         pass
+    assert pool.close_calls == 1
+
+
+def test_production_lifespan_closes_real_openai_client(monkeypatch):
+    pool = FakePool()
+    closed = []
+
+    class Transport(httpx2.MockTransport):
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    def no_network(request):
+        pytest.fail("lifespan 不應呼叫 OpenAI")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-FAKEkey" + "0123456789abcdef" * 3)
+    setup = _create_openai_client(_transport=Transport(no_network))
+    assert setup.client is not None
+    monkeypatch.setattr(llm_openai, "create_openai_client", lambda: setup)
+    monkeypatch.setattr(app_main, "build_pool", lambda url: pool)
+    app = app_main.create_production_app(
+        {
+            "YOUBIKE_DATABASE_URL": "postgresql:///unused",
+            "LINE_CHANNEL_SECRET": CONFIG.channel_secret,
+            "LINE_CHANNEL_ACCESS_TOKEN": CONFIG.channel_access_token,
+            "YOUBIKE_USER_HMAC_KEY": USER_HASH_KEY.hex(),
+            "YOUBIKE_REDIS_URL": "unix:///tmp/fake-redis.sock",
+            "LLM_DAILY_GLOBAL_LIMIT": "13",
+            "LLM_DAILY_USER_LIMIT": "7",
+        }
+    )
+    with TestClient(app):
+        assert closed == []
+    assert closed == [True]
+    assert pool.close_calls == 1
+
+
+def test_production_invalid_quota_disables_llm_without_logging_value(
+    monkeypatch, caplog
+):
+    pool = FakePool()
+
+    def unexpected():
+        pytest.fail("額度不合法時不應建立 client")
+
+    monkeypatch.setattr(app_main, "build_pool", lambda url: pool)
+    monkeypatch.setattr(llm_openai, "create_openai_client", unexpected)
+    with TestClient(
+        app_main.create_production_app(
+            {
+                "YOUBIKE_DATABASE_URL": "postgresql:///unused",
+                "LINE_CHANNEL_SECRET": CONFIG.channel_secret,
+                "LINE_CHANNEL_ACCESS_TOKEN": CONFIG.channel_access_token,
+                "YOUBIKE_USER_HMAC_KEY": USER_HASH_KEY.hex(),
+                "YOUBIKE_REDIS_URL": "unix:///tmp/fake-redis.sock",
+                "LLM_DAILY_GLOBAL_LIMIT": "malformed-test-value",
+                "LLM_DAILY_USER_LIMIT": "5",
+            }
+        )
+    ):
+        pass
+    assert "LLM disabled reason=invalid_format" in warnings_from_lifespan(caplog)
+    assert "malformed-test-value" not in caplog.text
     assert pool.close_calls == 1
 
 
@@ -372,7 +437,8 @@ def _wait_for_child(process, condition):
 def test_uvicorn_sigterm(mode, tmp_path):
     if mode == "W4" and not os.environ.get("YOUBIKE_TEST_DATABASE_URL"):
         pytest.skip("W4 需要真實 PostgreSQL 測試資料庫")
-    assert importlib.metadata.version("uvicorn") == "0.55.0"
+    if importlib.metadata.version("uvicorn") != "0.55.0":
+        pytest.skip("SIGTERM 路徑驗收使用 uvicorn 0.55.0")
 
     port = unused_tcp_port()
     path = tmp_path / "uvicorn.log"

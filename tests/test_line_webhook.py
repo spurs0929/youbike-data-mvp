@@ -15,6 +15,7 @@ import logging
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -34,7 +35,8 @@ from line_commands import (
     UNSUPPORTED_TEXT,
 )
 from line_dispatch import InlineDispatcher
-from line_store import InMemoryLineEventStore
+from line_llm import BUSY_TEXT, FAILED_TEXT, QUOTA_TEXT, LineLlm, LlmGate
+from line_store import InMemoryLineEventStore, QuotaLimits
 from line_webhook import (
     MAX_BODY_BYTES,
     MAX_TEXT_LENGTH,
@@ -54,6 +56,8 @@ from line_webhook import (
     user_log_id,
     utf16_length,
 )
+from llm_agent import LlmAgent, ModelResponse
+from llm_guard import new_canary
 from rate_limiter import InMemoryRateLimiter
 from repository import (
     InMemoryStationRepository,
@@ -173,6 +177,7 @@ def make_client(
     limiter=_DEFAULT_LIMITER,
     monotonic=None,
     dispatcher=None,
+    llm=None,
 ):
     if repository is None:
         repository = InMemoryStationRepository(STATIONS)
@@ -194,6 +199,7 @@ def make_client(
             rate_limiter=limiter,
             reply_func=reply,
             dispatcher=dispatcher,
+            llm=llm,
             clock=lambda: NOW,
             **extra,
         )
@@ -213,6 +219,234 @@ def post(client, body: bytes, signature: str | None = "auto", **headers):
         headers["X-Line-Signature"] = signature
     headers.setdefault("Content-Type", "application/json")
     return client.post(WEBHOOK_PATH, content=body, headers=headers)
+
+
+class WebhookModel:
+    def __init__(self, *, before_answer=None, answer="請提供附近地標。"):
+        self.calls = []
+        self.before_answer = before_answer
+        self.answer = answer
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs["input_items"])
+        if self.before_answer is not None:
+            self.before_answer()
+        return ModelResponse(
+            (
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": self.answer}],
+                },
+            )
+        )
+
+
+def make_line_llm(model, *, gate=None, limits=None, monotonic=time.monotonic):
+    return LineLlm(
+        LlmAgent(
+            model,
+            InMemoryStationRepository(STATIONS),
+            new_canary(),
+            (SECRET, TOKEN),
+            monotonic,
+        ),
+        gate or LlmGate(),
+        limits or QuotaLimits(30, 5),
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "source", "expected"),
+    [
+        ("台大", {"type": "user", "userId": USER_ID}, 1),
+        ("陌生站", {"type": "group", "groupId": "C-test", "userId": USER_ID}, 0),
+        ("陌生站", {"type": "user"}, 0),
+        ("101", {"type": "user", "userId": USER_ID}, 0),
+        ("1" * 33, {"type": "user", "userId": USER_ID}, 0),
+        ("市政府", {"type": "user", "userId": USER_ID}, 0),
+        ("\0", {"type": "user", "userId": USER_ID}, 0),
+        (" " * 201 + "陌生站", {"type": "user", "userId": USER_ID}, 0),
+    ],
+)
+def test_llm_webhook_entry(text, source, expected):
+    model = WebhookModel()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    client = make_client(reply=SpyReply(), store=store, llm=make_line_llm(model))
+    event = text_event(text)
+    event["source"] = source
+    assert post(client, payload(event)).status_code == 200
+    assert len(model.calls) == sum(store.global_usage.values()) == expected
+
+
+def test_llm_initial_deadline_includes_deterministic_lookup(caplog):
+    now = [0.0]
+
+    class SlowRepository(InMemoryStationRepository):
+        def search_by_name(self, keyword, *, limit):
+            now[0] = 21.0
+            return super().search_by_name(keyword, limit=limit)
+
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    gate = LlmGate()
+    spy = SpyReply()
+    model = WebhookModel()
+    client = make_client(
+        repository=SlowRepository([]),
+        reply=spy,
+        store=store,
+        llm=make_line_llm(model, gate=gate, monotonic=lambda: now[0]),
+        monotonic=lambda: now[0],
+    )
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        assert post(client, payload(text_event("測試查無站名"))).status_code == 200
+    assert outcomes(caplog)[0][0] == "answered"
+    assert "quota=none llm_skip=deadline" in caplog.text
+    assert spy.calls[0][1].startswith("找不到符合")
+    assert model.calls == []
+    assert store.global_usage == {}
+
+
+@pytest.mark.parametrize(
+    ("mode", "outcome"),
+    [
+        ("shutdown", "llm_shutdown"),
+        ("global", "llm_quota_global"),
+        ("user", "llm_quota_user"),
+        ("unavailable", "llm_quota_unavailable"),
+        ("quota_delay", "llm_failed"),
+        ("reply_delay", "reply_expired"),
+        ("model_error", "llm_failed"),
+        ("unsafe_output", "llm_fallback"),
+    ],
+)
+def test_llm_webhook_failure_paths(mode, outcome, caplog):
+    now = [0.0]
+
+    class Store(InMemoryLineEventStore):
+        def consume_quota(self, *args):
+            if mode == "unavailable":
+                raise RepositoryUnavailableError("private quota error")
+            result = super().consume_quota(*args)
+            if mode == "quota_delay":
+                now[0] = 21.0
+            return result
+
+    def before_answer():
+        assert sum(store.global_usage.values()) == 1
+        if mode == "reply_delay":
+            now[0] = 51.0
+        if mode == "model_error":
+            raise RuntimeError("private model error")
+
+    store = Store(clock=lambda: NOW)
+    gate = LlmGate()
+    if mode == "shutdown":
+        gate.close()
+    limits = {
+        "global": QuotaLimits(0, 0),
+        "user": QuotaLimits(5, 0),
+    }.get(mode)
+    spy = SpyReply()
+    model = WebhookModel(
+        before_answer=before_answer,
+        answer=TOKEN if mode == "unsafe_output" else "請提供附近地標。",
+    )
+    llm = make_line_llm(model, gate=gate, limits=limits, monotonic=lambda: now[0])
+    client = make_client(reply=spy, store=store, llm=llm, monotonic=lambda: now[0])
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        assert post(client, payload(text_event("測試查無站名"))).status_code == 200
+    assert outcomes(caplog)[0][0] == outcome
+    assert gate.stats().permits == 0
+    assert store.status_of("01EVT1") == "done"
+    charged = mode in {"quota_delay", "reply_delay", "model_error", "unsafe_output"}
+    assert sum(store.global_usage.values()) == int(charged)
+    assert len(model.calls) == int(charged and mode != "quota_delay")
+    if mode == "reply_delay":
+        assert spy.calls == []
+    elif mode in {"global", "user"}:
+        assert spy.calls[0][1] == QUOTA_TEXT
+    elif mode in {"quota_delay", "model_error"}:
+        assert spy.calls[0][1] == FAILED_TEXT
+    assert "測試查無站名" not in caplog.text
+    assert TOKEN not in caplog.text
+    assert "private quota error" not in caplog.text
+    assert "private model error" not in caplog.text
+
+
+def test_llm_holds_user_slot_through_reply_and_memory_update():
+    model = WebhookModel()
+    llm = make_line_llm(model)
+    entered = threading.Event()
+    release = threading.Event()
+    spy = SpyReply()
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+
+    def reply(token, text):
+        if token == "first":
+            entered.set()
+            assert release.wait(5)
+        spy(token, text)
+
+    client = make_client(reply=reply, llm=llm, store=store)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(
+            post, client, payload(text_event("第一站", "first", "01FIRST"))
+        )
+        try:
+            assert entered.wait(5)
+            assert (
+                post(
+                    client, payload(text_event("第二站", "second", "01SECOND"))
+                ).status_code
+                == 200
+            )
+            assert spy.calls == [("second", BUSY_TEXT)]
+            assert sum(store.global_usage.values()) == 1
+        finally:
+            release.set()
+        assert first.result(timeout=5).status_code == 200
+    assert (
+        post(client, payload(text_event("第三站", "third", "01THIRD"))).status_code
+        == 200
+    )
+    assert model.calls[1][0] == {"role": "user", "content": "第一站"}
+    assert model.calls[1][1] == {"role": "assistant", "content": "請提供附近地標。"}
+
+
+@pytest.mark.parametrize("first_result", ["reply_failed", "expired", "fallback"])
+def test_llm_pii_masking_and_unsent_or_fallback_memory(first_result):
+    now = [0.0]
+
+    def before_answer():
+        if first_result == "expired":
+            now[0] = 51.0
+
+    spy = SpyReply(
+        fail_on=[("first", RuntimeError("reply failure"))]
+        if first_result == "reply_failed"
+        else []
+    )
+    model = WebhookModel(
+        before_answer=before_answer,
+        answer=SECRET if first_result == "fallback" else "請提供附近地標。",
+    )
+    llm = make_line_llm(model, monotonic=lambda: now[0])
+    client = make_client(reply=spy, llm=llm, monotonic=lambda: now[0])
+    first = text_event("陌生站 visitor@example.org", "first", "01FIRST")
+    assert post(client, payload(first)).status_code == 200
+    sent = json.dumps(model.calls[0], ensure_ascii=False)
+    assert "[email]" in sent
+    assert "visitor@example.org" not in sent
+    assert USER_ID not in sent
+    assert all(SECRET not in message for _, message in spy.calls)
+
+    model.before_answer = None
+    model.answer = "請提供附近地標。"
+    assert (
+        post(client, payload(text_event("第二站", "second", "01SECOND"))).status_code
+        == 200
+    )
+    assert model.calls[1] == [{"role": "user", "content": "第二站"}]
 
 
 # ================================================================ 簽章驗證
@@ -782,7 +1016,7 @@ def test_unexpected_processing_error_marks_failed(monkeypatch, caplog):
     def boom(event, handler):
         raise RuntimeError("bug with secret detail")
 
-    monkeypatch.setattr(line_webhook, "compose_reply", boom)
+    monkeypatch.setattr(line_webhook, "_compose_reply", boom)
     spy = SpyReply()
     store = InMemoryLineEventStore(clock=lambda: NOW)
     with caplog.at_level(logging.INFO, logger="line_webhook"):
@@ -1270,7 +1504,8 @@ def test_sdk_invalid_signature_error_is_the_v3_class():
 # ================================================================ 每事件 outcome（B1a）
 
 OUTCOME_RE = re.compile(
-    r"^LINE event outcome=(\S+) reply=(\S+) type=(\S+) event=(\S+) user=(\S+)$"
+    r"^LINE event outcome=(\S+) reply=(\S+) type=(\S+) event=(\S+) user=(\S+)"
+    r" quota=(?:taken|none) llm_skip=\S+$"
 )
 
 
@@ -1467,7 +1702,7 @@ def test_unexpected_exception_logs_internal_error_once(monkeypatch, caplog):
     def boom(event, handler):
         raise RuntimeError("bug with secret detail")
 
-    monkeypatch.setattr(line_webhook, "compose_reply", boom)
+    monkeypatch.setattr(line_webhook, "_compose_reply", boom)
     with caplog.at_level(logging.INFO, logger="line_webhook"):
         post(
             make_client(reply=SpyReply()),
@@ -1482,6 +1717,16 @@ def test_unexpected_exception_logs_internal_error_once(monkeypatch, caplog):
 def test_outcome_cases_cover_every_outcome_value():
     covered = {case[3] for case in OUTCOME_CASES}
     covered |= {"duplicate", "rate_limited", "rate_limited_silent", "internal_error"}
+    covered |= {
+        "llm_answered",
+        "llm_busy",
+        "llm_failed",
+        "llm_fallback",
+        "llm_quota_global",
+        "llm_quota_unavailable",
+        "llm_quota_user",
+        "llm_shutdown",
+    }
     assert covered == line_webhook.OUTCOMES
 
 
