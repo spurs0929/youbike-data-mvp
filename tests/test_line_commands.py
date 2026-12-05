@@ -158,6 +158,14 @@ def test_unknown_station_id_with_no_name_match():
     assert "說明" in text
 
 
+def test_explicit_station_id_miss_takes_precedence_over_keyword_shape():
+    # 保護 _search 的結果分類契約。公開入口目前只把 ASCII 數字視為站號。
+    command = handler(repository=SpyRepository())
+    result = command._search("S1", NOW, not_found="查無站號 S1。")
+    assert result.kind is TextQueryKind.ID_NOT_FOUND
+    assert result.text.startswith("查無站號 S1。")
+
+
 def test_digits_longer_than_station_id_are_searched_as_keyword():
     repo = SpyRepository()
     handler(repository=repo).reply_for_text("1" * 33)

@@ -1,6 +1,7 @@
 """Patch 2a 的 lifespan 順序、停止預算與資源關閉。"""
 
 import importlib.metadata
+import json
 import logging
 import os
 import signal
@@ -18,14 +19,29 @@ import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from test_api import FakePool, OrderedPool, RecordingDispatcher, unused_tcp_port
-from test_line_webhook import CONFIG, USER_HASH_KEY, payload, sign, text_event
+from test_line_webhook import (
+    CONFIG,
+    NOW,
+    USER_HASH_KEY,
+    SpyReply,
+    payload,
+    post,
+    sign,
+    text_event,
+)
+from test_llm_openai import FAKE_KEY, message_item, response_body
 
 import app_main
+import line_webhook
 import llm_openai
-from line_dispatch import BoundedDispatcher
+from line_commands import LineCommandHandler, TextQueryKind, TextQueryResult
+from line_dispatch import BoundedDispatcher, InlineDispatcher
 from line_llm import AdmitRejection, LlmGate, _GatedModelClient
+from line_store import InMemoryLineEventStore
+from llm_guard import SAFE_REPLY
 from llm_openai import OpenAiCallError, _create_openai_client
-from repository import TrackedPool
+from rate_limiter import InMemoryRateLimiter
+from repository import InMemoryStationRepository, TrackedPool
 
 WAIT = 5
 
@@ -298,6 +314,137 @@ def test_production_invalid_quota_disables_llm_without_logging_value(
     assert "LLM disabled reason=invalid_format" in warnings_from_lifespan(caplog)
     assert "malformed-test-value" not in caplog.text
     assert pool.close_calls == 1
+
+
+@pytest.fixture
+def production_llm(monkeypatch):
+    pool = FakePool()
+    spy = SpyReply()
+    requests = []
+    clients = []
+    gates = []
+    reply = "請提供附近地標。"
+
+    class Repository(InMemoryStationRepository):
+        def ping(self):
+            return True
+
+    def send(request):
+        requests.append(request)
+        return httpx2.Response(200, json=response_body([message_item(reply)]))
+
+    def create_model_client():
+        setup = _create_openai_client(_transport=httpx2.MockTransport(send))
+        assert setup.client is not None
+        clients.append(setup.client)
+        return setup
+
+    def create_gate():
+        gate = LlmGate()
+        gates.append(gate)
+        return gate
+
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
+    monkeypatch.setattr(llm_openai, "create_openai_client", create_model_client)
+    monkeypatch.setattr(app_main, "build_pool", lambda url: pool)
+    monkeypatch.setattr(
+        app_main, "PooledStationRepository", lambda pool: Repository([])
+    )
+    monkeypatch.setattr(app_main, "PooledLineEventStore", lambda pool: store)
+    monkeypatch.setattr(app_main, "build_redis_client", lambda url: object())
+    monkeypatch.setattr(
+        app_main, "RedisRateLimiter", lambda backend: InMemoryRateLimiter()
+    )
+    monkeypatch.setattr(app_main, "LlmGate", create_gate)
+    monkeypatch.setattr(app_main, "BoundedDispatcher", InlineDispatcher)
+    monkeypatch.setattr(line_webhook, "make_sdk_reply", lambda token: spy)
+    environ = {
+        "YOUBIKE_DATABASE_URL": "postgresql:///unused",
+        "LINE_CHANNEL_SECRET": CONFIG.channel_secret,
+        "LINE_CHANNEL_ACCESS_TOKEN": CONFIG.channel_access_token,
+        "YOUBIKE_USER_HMAC_KEY": USER_HASH_KEY.hex(),
+        "YOUBIKE_REDIS_URL": "unix:///tmp/fake-redis.sock",
+        "LLM_DAILY_GLOBAL_LIMIT": "13",
+        "LLM_DAILY_USER_LIMIT": "7",
+    }
+    return SimpleNamespace(
+        environ=environ,
+        requests=requests,
+        clients=clients,
+        gates=gates,
+        spy=spy,
+        reply=reply,
+    )
+
+
+def test_production_webhook_calls_sdk_and_closes_its_gate(production_llm, monkeypatch):
+    setup = production_llm
+    logger = logging.getLogger("line_llm")
+    monkeypatch.setattr(logger, "level", logging.WARNING)
+    monkeypatch.setattr(app_main, "new_canary", lambda: "k3m9x2q8w7z1p4t6r5y0")
+    with TestClient(app_main.create_production_app(setup.environ)) as client:
+        assert post(client, payload(text_event("陌生站"))).status_code == 200
+        (request,) = setup.requests
+        assert "k3m9x2q8w7z1p4t6r5y0" in json.loads(request.content)["instructions"]
+        assert logger.level == logging.INFO
+        assert setup.spy.calls == [("reply-token-1", setup.reply)]
+        (gate,) = setup.gates
+        assert not gate.stats().closing
+    assert gate.stats().closing
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "LINE_CHANNEL_SECRET",
+        "LINE_CHANNEL_ACCESS_TOKEN",
+        "YOUBIKE_USER_HMAC_KEY",
+        "YOUBIKE_REDIS_URL",
+    ],
+)
+def test_production_does_not_initialize_llm_when_line_unavailable(
+    production_llm, setting
+):
+    setup = production_llm
+    del setup.environ[setting]
+    with TestClient(app_main.create_production_app(setup.environ)) as client:
+        assert post(client, payload(text_event("陌生站"))).status_code == 503
+    assert setup.clients == setup.requests == setup.gates == setup.spy.calls == []
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        CONFIG.channel_access_token,
+        CONFIG.channel_secret,
+        USER_HASH_KEY.hex(),
+        FAKE_KEY,
+    ],
+    ids=["line-token", "line-secret", "hmac-key", "openai-key"],
+)
+def test_production_webhook_blocks_configured_secrets(
+    production_llm, secret, monkeypatch, caplog
+):
+    setup = production_llm
+    # 分段避開通用金鑰樣式，實際驗證設定值有交給 guard。
+    text = " ".join(secret[index : index + 8] for index in range(0, len(secret), 8))
+    if len(text) > 50:
+        # 真實站名查詢會先拒絕長字串。只替換查詢結果，讓完整金鑰能走到 guard。
+        monkeypatch.setattr(
+            LineCommandHandler,
+            "query_text",
+            lambda self, text: TextQueryResult(
+                TextQueryKind.NAME_NOT_FOUND, "站名查無"
+            ),
+        )
+    with TestClient(app_main.create_production_app(setup.environ)) as client:
+        assert post(client, payload(text_event(text))).status_code == 200
+    assert len(setup.clients) == len(setup.gates) == 1
+    assert setup.requests == []
+    assert setup.spy.calls == [("reply-token-1", SAFE_REPLY)]
+    assert secret not in caplog.text
+    assert text not in caplog.text
 
 
 def test_k1_client_close_exception_warns_once_and_keeps_pool(caplog):

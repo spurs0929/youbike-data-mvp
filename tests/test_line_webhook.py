@@ -56,8 +56,8 @@ from line_webhook import (
     user_log_id,
     utf16_length,
 )
-from llm_agent import LlmAgent, ModelResponse
-from llm_guard import new_canary
+from llm_agent import OUTCOME_ANSWERED, LlmAgent, ModelResponse
+from llm_guard import SAFE_REPLY, new_canary
 from rate_limiter import InMemoryRateLimiter
 from repository import (
     InMemoryStationRepository,
@@ -262,6 +262,7 @@ def make_line_llm(model, *, gate=None, limits=None, monotonic=time.monotonic):
         ("陌生站", {"type": "group", "groupId": "C-test", "userId": USER_ID}, 0),
         ("陌生站", {"type": "user"}, 0),
         ("101", {"type": "user", "userId": USER_ID}, 0),
+        ("9999", {"type": "user", "userId": USER_ID}, 0),
         ("1" * 33, {"type": "user", "userId": USER_ID}, 0),
         ("市政府", {"type": "user", "userId": USER_ID}, 0),
         ("\0", {"type": "user", "userId": USER_ID}, 0),
@@ -413,13 +414,68 @@ def test_llm_holds_user_slot_through_reply_and_memory_update():
     assert model.calls[1][1] == {"role": "assistant", "content": "請提供附近地標。"}
 
 
-@pytest.mark.parametrize("first_result", ["reply_failed", "expired", "fallback"])
-def test_llm_pii_masking_and_unsent_or_fallback_memory(first_result):
-    now = [0.0]
+def test_llm_shutdown_during_model_call_rejects_followup_call(caplog):
+    gate = LlmGate()
 
-    def before_answer():
-        if first_result == "expired":
+    class ToolModel(WebhookModel):
+        def create(self, **kwargs):
+            self.calls.append(kwargs["input_items"])
+            assert gate.stats().active_calls == 1
+            gate.close()
+            assert gate.wait_calls(0) == 1
+            return ModelResponse(
+                (
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "search_stations",
+                        "arguments": '{"keyword":"市政府"}',
+                    },
+                )
+            )
+
+    model = ToolModel()
+    spy = SpyReply()
+    client = make_client(reply=spy, llm=make_line_llm(model, gate=gate))
+    with caplog.at_level(logging.INFO):
+        assert post(client, payload(text_event("陌生站"))).status_code == 200
+    assert len(model.calls) == 1
+    assert spy.calls == [("reply-token-1", FAILED_TEXT)]
+    assert "error_type=LlmShuttingDown" in caplog.text
+    assert gate.stats().active_calls == gate.stats().permits == 0
+
+
+def test_llm_fallback_when_output_contains_current_user_hash(caplog):
+    hashed = user_hash(USER_ID, USER_HASH_KEY)
+    # 分段避開通用連續 hex 樣式，確保實際依目前事件的 user_hash 比對。
+    answer = " ".join(hashed[index : index + 8] for index in range(0, len(hashed), 8))
+    model = WebhookModel(answer=answer)
+    spy = SpyReply()
+    client = make_client(reply=spy, llm=make_line_llm(model))
+    with caplog.at_level(logging.INFO):
+        assert post(client, payload(text_event("陌生站"))).status_code == 200
+    assert len(model.calls) == 1
+    assert spy.calls == [("reply-token-1", SAFE_REPLY)]
+    assert outcomes(caplog) == [("llm_fallback", "sent", "01EVT1")]
+    assert answer not in caplog.text
+
+
+@pytest.mark.parametrize("first_result", ["reply_failed", "expired", "fallback"])
+def test_llm_pii_masking_and_unsent_or_fallback_memory(
+    first_result, monkeypatch, caplog
+):
+    now = [0.0]
+    results = []
+    respond = LlmAgent.respond
+
+    def respond_then_expire(agent, *args):
+        result = respond(agent, *args)
+        results.append(result.outcome)
+        if first_result == "expired" and len(results) == 1:
             now[0] = 51.0
+        return result
+
+    monkeypatch.setattr(LlmAgent, "respond", respond_then_expire)
 
     spy = SpyReply(
         fail_on=[("first", RuntimeError("reply failure"))]
@@ -427,20 +483,25 @@ def test_llm_pii_masking_and_unsent_or_fallback_memory(first_result):
         else []
     )
     model = WebhookModel(
-        before_answer=before_answer,
         answer=SECRET if first_result == "fallback" else "請提供附近地標。",
     )
     llm = make_line_llm(model, monotonic=lambda: now[0])
-    client = make_client(reply=spy, llm=llm, monotonic=lambda: now[0])
+    store = InMemoryLineEventStore(clock=lambda: NOW)
+    client = make_client(reply=spy, llm=llm, store=store, monotonic=lambda: now[0])
     first = text_event("陌生站 visitor@example.org", "first", "01FIRST")
-    assert post(client, payload(first)).status_code == 200
+    with caplog.at_level(logging.INFO, logger="line_webhook"):
+        assert post(client, payload(first)).status_code == 200
+    if first_result == "expired":
+        assert results == [OUTCOME_ANSWERED]
+        assert outcomes(caplog) == [("reply_expired", "none", "01FIRST")]
+        assert spy.calls == []
+        assert sum(store.global_usage.values()) == 1
     sent = json.dumps(model.calls[0], ensure_ascii=False)
     assert "[email]" in sent
     assert "visitor@example.org" not in sent
     assert USER_ID not in sent
     assert all(SECRET not in message for _, message in spy.calls)
 
-    model.before_answer = None
     model.answer = "請提供附近地標。"
     assert (
         post(client, payload(text_event("第二站", "second", "01SECOND"))).status_code
