@@ -387,3 +387,30 @@ def test_diag_script_does_not_record_environment():
     text = _without_comments(_read("diag-api-latency.sh"), "#")
     for forbidden in ("env ", "printenv", "/environ", "set -x"):
         assert forbidden not in text, forbidden
+
+
+# ================================================================ rsyslog（2026-12-06 隱私修正）
+# API 事件紀錄含 16 碼使用者代碼，只能留在 journald（14 天）；rsyslog 以專屬標籤排除。
+
+
+def _rsyslog_rules() -> list[str]:
+    text = _without_comments(_read("rsyslog-youbike.conf"), "#")
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def test_unit_uses_dedicated_syslog_identifier(unit):
+    assert unit["SyslogIdentifier"] == ["youbike-api"]
+
+
+def test_rsyslog_drops_exactly_the_unit_identifier(unit):
+    (identifier,) = unit["SyslogIdentifier"]
+    assert _rsyslog_rules() == [f"if $programname == '{identifier}' then stop"]
+
+
+def test_rsyslog_rule_installs_before_ubuntu_default_rules():
+    # rsyslog 依檔名順序載入 /etc/rsyslog.d；必須排在 50-default.conf（寫入 /var/log/syslog）之前
+    readme = _read("README.md")
+    targets = set(re.findall(r"/etc/rsyslog\.d/([0-9]{2})-youbike-api\.conf", readme))
+    assert targets and all(int(prefix) < 50 for prefix in targets)
+    assert "rsyslog-youbike.conf" in readme
+    assert "rsyslogd -N1" in readme

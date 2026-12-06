@@ -39,6 +39,7 @@
 | `check_health.py` | 不安裝，從 repo 執行 | 唯讀檢查：最近成功擷取（> 10 分鐘警告）、磁碟使用率（≥ 80% 警告） |
 | `logrotate-youbike` | `/etc/logrotate.d/youbike` | `logs/*.log`（`collect.log`、`health.log`，D1-a 起含 `snapshot.log`，LINE 部署起含 `line-cleanup.log`）每日輪替，保留 14 天，單檔 20 MB 上限 |
 | `journald-youbike.conf` | `/etc/systemd/journald.conf.d/youbike.conf` | 系統日誌保留 14 天、最多 200 MB |
+| `rsyslog-youbike.conf` | `/etc/rsyslog.d/10-youbike-api.conf` | API 日誌（標籤 `youbike-api`）不寫入 `/var/log/syslog`，只留在 journald（見〈事件日誌〉的〈不寫入 rsyslog〉） |
 | `env.example` | 不安裝 | 環境變數說明（`YOUBIKE_DATA_DIR`；D1-a 起加上 `YOUBIKE_DATABASE_URL`） |
 | `postgresql-youbike.conf` | `/etc/postgresql/16/main/conf.d/youbike.conf` | D1-a：只用 Unix socket、`max_connections`、`shared_buffers` |
 | `Caddyfile` | `/etc/caddy/Caddyfile` | D1-b：HTTPS 入口；API-3 起以白名單精確比對轉送 API 與 LINE webhook，其他一律 404 |
@@ -1701,6 +1702,94 @@ printf "%s" "$L" | grep . | sort | uniq -c | sort -rn || true
 
 - 只輸出筆數與 `outcome／reply` 分組，不輸出 event id 或使用者代碼。
 - 讀不到 journal 時印 `ERROR` 並以非 0 結束；「事件總數：0」代表這段時間沒有事件。
+
+#### 不寫入 rsyslog（2026-12-06，隱私修正）
+
+**問題**：Ubuntu 的 journald 預設 `ForwardToSyslog=yes`，rsyslog 再把所有訊息寫進 `/var/log/syslog`
+（`/etc/logrotate.d/rsyslog`：每週輪替、保留 4 份，約 5 週）。API 的事件紀錄含 16 碼使用者代碼，
+隱私說明承諾系統日誌原則上保存不超過 14 天，因此 API 日誌只能留在 journald（`journald-youbike.conf`）。
+
+**做法**：unit 檔設 `SyslogIdentifier=youbike-api`（專屬標籤，不影響其他 uvicorn 程式），
+`rsyslog-youbike.conf` 以 `if $programname == 'youbike-api' then stop` 排除。檔名 `10-` 排在 `50-default.conf` 之前。
+不改 journald 的轉送設定、不改其他系統日誌。`journalctl -u youbike-api` 依 unit 查詢，不受標籤影響。
+
+【VM】Y-1. 安裝 unit 與 rsyslog 規則（先完成 U-1 到含本修正的 commit；`src/` 沒有變更）：
+
+```bash
+sudo bash -euo pipefail -c '
+A=/opt/youbike-api
+R=/etc/rsyslog.d/10-youbike-api.conf
+install -m 644 -o root -g root "$A/deploy/youbike-api.service" /etc/systemd/system/youbike-api.service
+systemd-analyze verify /etc/systemd/system/youbike-api.service
+install -m 644 -o root -g root "$A/deploy/rsyslog-youbike.conf" "$R"
+rsyslogd -N1 || { rm -f -- "$R"; echo "ERROR: rsyslog 語法檢查失敗，已移除 $R，rsyslog 未重新啟動"; exit 1; }
+systemctl daemon-reload
+systemctl restart rsyslog
+systemctl restart youbike-api
+SECONDS=0; ok=0
+while [ "$SECONDS" -lt 30 ]; do
+  if curl -fs --connect-timeout 1 --max-time 2 -o /dev/null http://127.0.0.1:8000/health; then ok=1; break; fi
+  sleep 1
+done
+[ "$ok" = 1 ] || { echo "ERROR: 30 秒內 /health 沒有回 200"; exit 1; }
+echo "標籤：$(systemctl show -p SyslogIdentifier --value youbike-api)；rsyslog：$(systemctl is-active rsyslog)"
+echo "Y-1 OK"
+'
+```
+
+預期：`rsyslogd -N1` 印出 `End of config validation run. Bye.`；最後兩行 `標籤：youbike-api；rsyslog：active`、`Y-1 OK`。
+
+【VM】Y-2. 一次性清理既有的 API 日誌行（只有 2026-12-06 修正時執行一次）：
+
+```bash
+sudo bash -euo pipefail -c '
+BK=$(mktemp -d /root/yb-syslog-cleanup.XXXXXX)   # 700，只作本次回滾用，Y-3 通過後刪除
+PAT="^[^ ]+ [^ ]+ (uvicorn|youbike-api)\[[0-9]+\]: "   # 只比對「時間 主機 標籤[pid]:」的標籤位置
+systemctl stop syslog.socket rsyslog.service      # 避免清理時 rsyslog 同時寫入
+for f in /var/log/syslog /var/log/syslog.1; do
+  [ -f "$f" ] || continue
+  before=$(stat -c "%U:%G %a %i" "$f")
+  cp -p -- "$f" "$BK/"; chmod 600 "$BK/$(basename "$f")"
+  T=$(mktemp -p "$BK")
+  { grep -vE -- "$PAT" "$f" || [ $? -eq 1 ]; } > "$T"
+  cat "$T" > "$f"                                   # 寫回同一個檔案：保留 inode、owner、group、mode
+  rm -f -- "$T"
+  after=$(stat -c "%U:%G %a %i" "$f")
+  [ "$before" = "$after" ] || { echo "ERROR: $f 屬性改變（$before → $after）"; exit 1; }
+  echo "$f：剩 $(grep -cE -- "$PAT" "$f" || true) 行；屬性 $after 不變"
+done
+systemctl start syslog.socket rsyslog.service
+echo "rsyslog：$(systemctl is-active rsyslog)；暫存備份 $BK"
+'
+```
+
+- 先停 `syslog.socket` 與 `rsyslog.service`（只停 service 時 socket 可能把它喚醒）；停止的幾秒內新訊息仍在 journald。
+- `.gz` 舊檔不修改：清理前已確認不含事件行（Y-3 再確認一次）。
+
+【VM】Y-3. 驗收（唯讀；最後刪除暫存備份）：只改第 2 行 `BK=`（Y-2 最後印出的目錄）：
+
+```bash
+sudo bash -euo pipefail -c '
+BK=<Y-2 印出的暫存備份目錄>
+M="yb-rsyslog-check-$(date +%s)"
+T0=$(date -u +%Y-%m-%dT%H:%M:%S)
+logger -t yb-check "$M"                                                     # 其他系統日誌照常寫入的對照組
+curl -s -o /dev/null -X POST -H "X-Line-Signature: x" --data "{}" http://127.0.0.1:8000/line/webhook   # 讓 API 寫一行 WARNING
+sleep 3
+echo "對照組寫入 syslog：$(grep -c -- "$M" /var/log/syslog || true)（應為 1）"
+echo "API 新日誌在 journald：$(journalctl -u youbike-api --since "$T0" -o cat | grep -c "簽章" || true)（應 ≥ 1）"
+echo "API 日誌在 syslog、syslog.1：$(cat /var/log/syslog /var/log/syslog.1 2>/dev/null | grep -cE "^[^ ]+ [^ ]+ (uvicorn|youbike-api)\[[0-9]+\]: " || true)（應為 0）"
+echo "其他 /var/log 檔案含事件行或使用者代碼（不含 journal）："
+find /var/log -path /var/log/journal -prune -o -type f -print0 | xargs -0 zgrep -lE "LINE event outcome=|user=[0-9a-f]{16}" 2>/dev/null || echo "  （無）"
+echo "/tmp、/var/tmp："; grep -rlE "LINE event outcome=" /tmp /var/tmp 2>/dev/null || echo "  （無）"
+echo "journald 最舊一筆：$(journalctl --no-pager -o short-iso | head -1 | cut -d" " -f1)（應不早於 14 天前）"
+case "$BK" in /root/yb-syslog-cleanup.*) rm -rf -- "$BK"; echo "已刪除暫存備份 $BK";; *) echo "ERROR: BK 不是 Y-2 的目錄，未刪除"; exit 1;; esac
+'
+```
+
+- 「其他 /var/log 檔案」與「/tmp」都應為「（無）」；有列出檔案時先不要刪備份，回報後再處理。
+- 回滾（只在 Y-2 後確認有問題、且尚未執行 Y-3 時）：停 `syslog.socket`、`rsyslog.service` 後以 `cat 備份 > 原檔` 寫回（保留原檔屬性），再啟動兩者；
+  規則本身的回滾是 `sudo rm /etc/rsyslog.d/10-youbike-api.conf && sudo systemctl restart rsyslog`。
 
 ### LINE 清理排程
 

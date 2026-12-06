@@ -41,6 +41,10 @@ Environment=YOUBIKE_DATABASE_URL=postgresql:///youbike
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile=-/etc/youbike/api.env
+# 日誌標籤固定為 youbike-api（預設是執行檔名 uvicorn）。journald 會把日誌轉送給 rsyslog（Ubuntu 預設
+# ForwardToSyslog=yes），deploy/rsyslog-youbike.conf 以這個標籤把 API 日誌排除在 /var/log/syslog 之外，
+# 讓含使用者代碼的事件紀錄只留在 journald（14 天，隱私說明）。用專屬標籤，不影響其他 uvicorn 程式。
+SyslogIdentifier=youbike-api
 
 ExecStart=/opt/youbike-api/.venv/bin/uvicorn app_main:create_production_app --factory \
     --host 127.0.0.1 --port 8000 --workers 1 \
