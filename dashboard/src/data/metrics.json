@@ -1,8 +1,8 @@
 {
-  "asOf": "2026-12-03T08:45:00+08:00",
-  "collection": { "batches": 16937, "failures": 0 },
-  "uptime": { "days": 11.7, "missingMinutes": 0 },
-  "snapshots": { "intervalMinutes": 5, "slots": 3094, "missingSlots": 0, "stationsPerSlot": 1826 },
-  "records": { "countInTenThousands": 565, "validPercent": 98.71 },
+  "asOf": "2026-12-06T11:24:00+08:00",
+  "collection": { "batches": 21416, "failures": 0 },
+  "uptime": { "days": 14.9, "missingMinutes": 0 },
+  "snapshots": { "intervalMinutes": 5, "slots": 3991, "missingSlots": 0, "stationsPerSlot": 1826 },
+  "records": { "countInTenThousands": 729, "validPercent": 98.76 },
   "upstream": { "interruptions": 2, "excludedSlots": 7, "excludedRecordsInTenThousands": 1.3 }
 }

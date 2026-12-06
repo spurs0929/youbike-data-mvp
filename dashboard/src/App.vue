@@ -27,6 +27,9 @@ const cards = [
   },
 ]
 
+const lineAddFriendUrl = 'https://line.me/R/ti/p/@804ybjry'
+const repoUrl = 'https://github.com/spurs0929/youbike-data-mvp'
+
 const pipeline = [
   { title: 'YouBike 開放資料', detail: '臺北市即時 JSON' },
   { title: '每分鐘擷取', detail: 'cron＋flock，原始 gzip' },
@@ -42,10 +45,10 @@ const pipeline = [
     <div class="container header-inner">
       <div class="brand">
         <span class="brand-icon" aria-hidden="true">🚲︎</span>
-        <span>YouBike 2.0 資料平台</span>
+        <span>YouBike 2.0 資料管線與查詢系統（非官方）</span>
       </div>
       <nav aria-label="專案連結">
-        <a class="button" href="https://github.com/spurs0929/youbike-data-mvp">GitHub 原始碼</a>
+        <a class="button" :href="repoUrl">GitHub 原始碼</a>
         <a class="button primary" href="#line-bot">加入 LINE Bot</a>
       </nav>
     </div>
@@ -69,7 +72,7 @@ const pipeline = [
           <dd class="metric-detail">{{ card.detail }}</dd>
         </div>
       </dl>
-      <p class="note">資料驗證正確識別上游來源{{ upstream.interruptions === 2 ? '兩' : count(upstream.interruptions) }}次停止更新（共 {{ count(upstream.excludedSlots) }} 個時間槽、約 {{ count(upstream.excludedRecordsInTenThousands) }} 萬筆），並排除在有效資料外。</p>
+      <p class="note">資料驗證偵測到 {{ count(upstream.interruptions) }} 次大規模資料過期事件（上游資料時間未更新），共 {{ count(upstream.excludedSlots) }} 個時間槽、約 {{ count(upstream.excludedRecordsInTenThousands) }} 萬筆，已排除在有效資料外。</p>
     </section>
 
     <section aria-labelledby="architecture-heading">
@@ -86,13 +89,17 @@ const pipeline = [
       <div>
         <h2 id="line-heading">用 LINE 查站點</h2>
         <p>傳送站名或位置即可查詢；輸入『說明』看用法，輸入『隱私』看隱私說明</p>
-        <button class="button primary" type="button" disabled>加好友連結尚未提供</button>
+        <a class="button primary" :href="lineAddFriendUrl" target="_blank" rel="noopener noreferrer">加入好友（@804ybjry）</a>
       </div>
-      <div class="qr-placeholder">LINE QR Code<br>預留位置</div>
+      <img class="qr-code" src="/line-qr.svg" width="132" height="132" alt="LINE 加好友 QR Code（@804ybjry）">
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="container">資料來源 · 臺北市 YouBike 2.0 即時開放資料</div>
+    <div class="container">
+      <p>本網站為個人開發之非官方公共自行車資料查詢工具，僅供學習及技術展示使用，與 YouBike 微笑單車股份有限公司及臺北市政府無隸屬、合作或授權關係。</p>
+      <p>資料來源：臺北市政府資料開放平台。即時資訊可能因資料更新延遲而與實際站點狀況有所差異。</p>
+      <p><a :href="repoUrl">GitHub 原始碼</a></p>
+    </div>
   </footer>
 </template>

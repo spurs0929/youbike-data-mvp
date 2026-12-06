@@ -1,0 +1,14 @@
+# Firebase CLI 本機快取與日誌（firebase deploy 會產生 .firebase/；出錯時會產生 firebase-debug.log）
+.firebase/
+firebase-debug*.log
+firestore-debug*.log
+ui-debug*.log
+
+# 憑證（本專案不使用 service account；預防誤放）
+serviceAccountKey.json
+*-firebase-adminsdk-*.json
+
+# 環境變數（Vite 的 .env、.env.local 等）
+.env
+.env.*
+!.env.example
