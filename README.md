@@ -6,6 +6,9 @@
 作品主軸：**Python Backend + Data Pipeline + LLM Integration（含 LLM 安全防護）**
 
 - 部署：GCP e2-micro（PostgreSQL、Redis、FastAPI＋uvicorn、Caddy HTTPS、systemd、cron）
+- 成果頁（靜態 Dashboard，Vue 3＋Vite，Firebase Hosting）：https://spurs0929-bike-data.web.app
+  （原始碼在 `codex/static-dashboard` 分支）
+- 非官方專案，與 YouBike 及臺北市政府無任何關係。
 
 ## 開發進度
 
@@ -17,9 +20,10 @@
 | 站點查詢 API | FastAPI、Repository 介面、連線池、`/health`／`/ready` | ✅ 上線 |
 | LINE Bot | 簽章驗證、站名與定位查詢、事件冪等、每位使用者限流（Redis） | ✅ 上線 |
 | LLM（模組） | 工具白名單、PII 遮罩、輸出過濾、有界的 Function Calling 迴圈、OpenAI 轉接器 | ✅ 完成（離線測試） |
-| LLM（評估） | 20 題實際模型評估腳本：正確性、prompt injection、PII、成本控制 | 離線部分完成，實際模型評估待執行 |
-| LLM 接進 LINE Bot | 每日額度扣減、對話記憶隔離、VM 部署 | 進行中 |
-| 收尾 | 歡迎訊息與隱私說明、清理排程、安全驗收 | 規劃中 |
+| LLM（評估） | 20 題實際模型評估：正確性、prompt injection、PII、成本控制 | ✅ 完成（兩輪皆達門檻 ≥ 19/20，安全類全數通過） |
+| LLM 接進 LINE Bot | 每日額度扣減、對話記憶隔離、VM 部署 | ✅ 上線 |
+| 收尾 | 歡迎訊息與隱私說明、清理排程、安全驗收 | ✅ 完成（2026-12-07 封版） |
+| 成果頁 | 靜態 Dashboard（Firebase Hosting） | ✅ 上線 |
 
 各階段的設計決策與紀錄見 [docs/progress.md](docs/progress.md)，部署步驟見 [deploy/README.md](deploy/README.md)。
 
@@ -74,6 +78,9 @@ src/
   app_main.py       正式環境進入點（連線池、Repository、LINE webhook）
   line_webhook.py   LINE webhook：簽章驗證、事件解析、冪等與事件狀態
   line_commands.py  LINE 固定指令與定位查詢（不呼叫 LLM）
+  line_dispatch.py  LINE 事件背景分派（回 200 不等待 LLM 完成）
+  line_llm.py       LLM 准入與停止控制
+  line_cleanup_job.py LINE 清理排程：逾時事件改 failed、刪除過期事件與每日用量
   line_store.py     Webhook 事件紀錄與每日 LLM 額度
   rate_limiter.py   每位使用者限流（Redis）
   llm_tools.py      LLM 工具白名單、參數驗證、結果序列化
@@ -162,6 +169,8 @@ data/
 
 - 輸入站名關鍵字（例如「市政府」）：回覆最多 5 站的可借車數與可還空位。
 - 傳送位置：回覆附近 500 公尺內的站點。
+- 自然語言問題（例如「市政府附近哪裡還有車」）：站名比對不到時，在一對一聊天中改由 LLM 以 Function Calling 查詢，有每日額度限制。
+- 「隱私」：隱私說明（加好友時也會自動回覆歡迎訊息與隱私說明）。
 - 「說明」：使用說明；貼圖、圖片等非文字訊息只回固定提示，不會送進模型。
 
 ### LLM 評估腳本
@@ -276,4 +285,5 @@ https://tcgbusfs.blob.core.windows.net/dotapp/youbike/v2/youbike_immediate.json
 
 ## 授權與資料使用
 
-資料來源為臺北市政府開放資料。本專案為職訓結訓作品與個人作品集用途。
+資料來源為臺北市政府開放資料。本專案為職訓結訓作品與個人作品集用途，
+屬非官方專案，與 YouBike 及臺北市政府無任何關係。

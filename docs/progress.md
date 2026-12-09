@@ -1,9 +1,9 @@
 # 開發紀錄與設計決策
 
 記錄每個批次實際完成的內容、做出的設計決策與理由，以及已知限制。
-整體架構與後續規劃以「YouBike 2.0 專案設計定版 v1.3」為準，本文件只記錄已實作的部分。
+整體架構與後續規劃以「YouBike 2.0 專案設計定版 v1.4」為準，本文件只記錄已實作的部分。
 
-- 最後更新：2026-11-29
+- 最後更新：2026-12-07（狀態摘要；逐批紀錄與測試數量停在 2026-11-30 前）
 - 測試數量：957 項（transform 28、collect 39、schema 61、schema_002 65、migration_files 8、check_health 13、snapshot 100、
   snapshot_job 129、snapshot_job_db 26、repository 67、repository_db 34、api 69、api_db 10、line_webhook 99、line_commands 48、
   line_store 26、rate_limiter 58、rate_limiter_redis 28、deploy_api 49）。
@@ -49,8 +49,7 @@ api.py / app_main.py  FastAPI 三個查詢端點＋/health、/ready      （API-
 兩者只透過資料目錄銜接，擷取不受資料庫狀態影響。
 
 部署：GCP e2-micro 上以 cron 每分鐘執行 `collect.py`（D0），每 5 分鐘執行 `snapshot_job.py`（D1），見下方。
-API 尚未部署：API-3a 的部署檔已在 repo（`deploy/youbike-api.service`、`deploy/api-db-role.sql`、`deploy/Caddyfile`），
-VM 安裝在 API-3b。
+API 已於 2026-11-28 部署（API-3b），由 Caddy HTTPS 對外；LINE Bot 與 LLM 之後陸續上線，見文末〈目前狀態〉。
 
 ---
 
@@ -753,21 +752,17 @@ VM 實測：API `MemoryCurrent` 約 108.6 MiB（含檔案快取）；整機 avai
 
 ---
 
-## 下一步
+## 目前狀態（2026-12-07 封版）
 
-12/11 必要功能：資料擷取、資料庫、API、LINE Bot、LLM Function Calling。
+12/11 必要功能（資料擷取、資料庫、API、LINE Bot、LLM Function Calling）都已上線，專案於 2026-12-07 封版（`03260da`），
+之後只處理資安、隱私與服務故障。
 
-1. **API-3 收尾（VM）**：部署 `MemorySwapMax=0`、15 分鐘診斷＋與 4C 重疊的壓測、閒置測試，依結案門檻結案
-   （API-3b 已於 2026-11-28 上線；驗收第 7 項與 `EXPLAIN ANALYZE` 已完成）。
-2. **LINE Bot**：額度接進 LLM 路徑（介面已完成）、限流（Redis 優先、PostgreSQL-only 備援，部署前依設計文件第九節決定）、
-   清理排程（含逾時事件改 failed）、`/ready/line`、歡迎訊息、VM 部署；資料表與權限在 LINE-2a、`webhookEventId` 冪等與事件狀態在
-   LINE-2b 完成（簽章驗證在 LINE-0、固定指令與定位查詢在 LINE-1 完成）。
-   個資處理（2026-11-23 決定）：
-   - LINE userId 只存 HMAC 64 碼（LINE-2a 已以 CHECK 限制）；保存期限事件 7 天、每日用量 30 天（2026-11-29 決定，清理排程待做）。
-     資料表用的 HMAC 金鑰為獨立的 `YOUBIKE_USER_HMAC_KEY`，與日誌用的衍生金鑰分開（2026-11-29 決定）。
-   - follow（加好友）事件回覆歡迎訊息時**附隱私說明**：記錄哪些資料、用途、保存多久。
-3. **LLM Function Calling**：最小範圍 1～2 個工具。送給 OpenAI 之前先做 **PII 遮罩**（例如電話、email、身分證字號等），
-   且不送出 LINE userId。
+- **LINE Bot**：每日額度、Redis 限流、清理排程（逾時事件改 failed、刪除過期資料）、加好友歡迎訊息與「隱私」指令已上線。
+- **LLM Function Calling**：已接進 LINE Bot 並部署；送出前做 PII 遮罩、不送 LINE userId；實際模型評估兩輪皆達門檻。
+- **日誌隱私**：API 日誌不寫入 rsyslog，只留在 journald 14 天（見 `deploy/README.md`〈不寫入 rsyslog〉）。
+- **成果頁**：靜態 Dashboard 部署於 Firebase Hosting（原始碼在 `codex/static-dashboard` 分支）。
 
-已決定、不再列為待辦：擷取排程執行環境與原始檔儲存位置（A1、A2：GCP e2-micro、VM 持久磁碟）、
-4C-2、4C-3、D1（2026-11-22 完成）、API-1、API-2a、API-2b（2026-11-22 完成）、LINE-0、LINE-1 程式與測試（2026-11-24、2026-11-29；VM 部署與手機實測待 D-4 後）。
+本文件的逐批紀錄寫到 LINE-2c（2026-11-30）；之後 LLM 接入、清理排程、隱私修正的詳細紀錄尚未補寫，
+各項做法見 `deploy/README.md` 與程式內說明。
+
+未實作（延後）：4D 每小時彙總、4E 快照清理、4B 歷史批次回補。
