@@ -101,7 +101,7 @@ tests/          單元測試、資料庫與 Redis 整合測試
 
 ## 環境需求
 
-- Python 3.10 以上
+- Python 3.11 以上
 - PostgreSQL 16、Redis（只有整合測試與正式環境需要）
 
 ```bash
