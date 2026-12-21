@@ -1172,12 +1172,12 @@ if [[ $INV =~ ^[0-9a-f]{32}$ ]] && J=$(journalctl --no-pager -o cat "_SYSTEMD_IN
   done
   # 秘密值不在日誌：樣本來自 api.env 的值與 Redis 密碼檔，只放在 600 暫存檔，不進命令列
   P=$(umask 077; mktemp)
-  if { cut -d= -f2- /etc/youbike/api.env; cat /etc/youbike/redis-api.pass /etc/youbike/redis-admin.pass; } 2>/dev/null | grep -v "^$" > "$P" \
-     && [ "$(wc -l < "$P")" -ge 6 ]; then
+  if { grep -v "^LLM_DAILY_" /etc/youbike/api.env | cut -d= -f2-; cat /etc/youbike/redis-api.pass /etc/youbike/redis-admin.pass; } 2>/dev/null | grep -v "^$" > "$P" \
+     && [ "$(wc -l < "$P")" -ge 7 ]; then
     c=$(printf "%s\n" "$J" | grep -cF -f "$P"); rc=$?
     if [ "$rc" -le 1 ] && [[ $c =~ ^[0-9]+$ ]]; then check_eq "日誌中出現秘密值的行數（樣本 $(wc -l < "$P") 筆）" "$c" 0; else oops "秘密值比對"; fi
   else
-    oops "秘密值樣本不足（預期至少 6 筆：api.env 4 個值＋2 個 Redis 密碼）"
+    oops "秘密值樣本不足（預期至少 7 筆：api.env 5 個金鑰值＋2 個 Redis 密碼）"
   fi
   rm -f -- "$P"
 else
@@ -1193,6 +1193,7 @@ echo "PASS $pass／FAIL $fail／ERROR $err"
 - 「未簽章 webhook」回 400 代表 LINE 金鑰、HMAC 金鑰、Redis 設定都已載入（先檢查設定、再檢查簽章）；
   **不代表已連上 Redis**（建立用戶端時不連線）。是否連得上以手機實測確認（傳「說明」應有回覆）。
 - 秘密值比對：樣本取自 `api.env` 的值與兩個 Redis 密碼檔，寫進 600 的暫存檔後以 `grep -F -f` 比對，不放進命令列，比對完立即刪除；空白行會先濾掉（空的 pattern 會比對到每一行，造成誤判）。
+  `LLM_DAILY_*` 是額度數字、不是秘密，不列入樣本：值只有 1～2 碼，會比對到程序編號等無關數字（2026-12-21 曾因此誤報 FAIL）。
 
 #### U-3. 回滾這次更新
 
