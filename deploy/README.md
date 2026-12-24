@@ -423,7 +423,7 @@ sudo crontab -u youbike -l | grep -v '^#' | grep -v '^$'
 
 - `snapshot.log` 只記錄 cron 的執行；D1-7 手動執行的結果輸出在終端機，所以日誌有 12 筆、資料庫有 13 個槽。
 - **依賴版本**：VM 為 pandas 3.1.1，本機（Python 3.10）無法安裝 pandas 3。4C 已在 VM 的 pandas 3.1.1 以真實資料驗證；
-  依賴版本的可重現性在 12/6 封板前處理。
+  依賴版本的可重現性在 12/6 封板前處理。（2026-12-21 更新：本機改用 Python 3.12，已可安裝 pandas 3。）
 
 ---
 
