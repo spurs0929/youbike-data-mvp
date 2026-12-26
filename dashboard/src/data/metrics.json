@@ -1,8 +1,8 @@
 {
-  "asOf": "2026-12-06T11:24:00+08:00",
-  "collection": { "batches": 21416, "failures": 0 },
-  "uptime": { "days": 14.9, "missingMinutes": 0 },
-  "snapshots": { "intervalMinutes": 5, "slots": 3991, "missingSlots": 0, "stationsPerSlot": 1826 },
-  "records": { "countInTenThousands": 729, "validPercent": 98.76 },
-  "upstream": { "interruptions": 2, "excludedSlots": 7, "excludedRecordsInTenThousands": 1.3 }
+  "asOf": "2026-12-26T10:30:00+08:00",
+  "collection": { "batches": 50160, "failures": 0 },
+  "uptime": { "days": 34.8, "missingMinutes": 1 },
+  "snapshots": { "intervalMinutes": 5, "slots": 9739, "missingSlots": 1, "stationsPerSlot": 1836 },
+  "records": { "countInTenThousands": 1781, "validPercent": 98.88 },
+  "upstream": { "interruptions": 4, "excludedSlots": 12, "excludedRecordsInTenThousands": 2.2 }
 }

@@ -11,14 +11,14 @@ const cards = [
     detail: `全部成功，失敗 ${count(collection.failures)}`,
   },
   {
-    label: '驗收後連續運作',
+    label: '驗收後運作天數',
     value: `${count(uptime.days)} 天`,
     detail: uptime.missingMinutes === 0 ? '每分鐘擷取零缺漏' : `缺漏 ${count(uptime.missingMinutes)} 分鐘`,
   },
   {
     label: `${snapshots.intervalMinutes} 分鐘快照時間槽`,
     value: count(snapshots.slots),
-    detail: `${snapshots.missingSlots === 0 ? '零缺漏' : `缺漏 ${count(snapshots.missingSlots)} 槽`}，每槽 ${count(snapshots.stationsPerSlot)} 站`,
+    detail: `${snapshots.missingSlots === 0 ? '零缺漏' : `缺漏 ${count(snapshots.missingSlots)} 槽`}，最新每槽 ${count(snapshots.stationsPerSlot)} 站`,
   },
   {
     label: '站點快照筆數',
